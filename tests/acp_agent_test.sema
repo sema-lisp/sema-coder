@@ -1,0 +1,331 @@
+;; The fixture replaces only the model. Exercise the production dispatcher,
+;; agent/run, scoped tools, history and MCP across a live pipe.
+(load "acp_client.sema")
+
+(define root (test-temp-path "acp"))
+(file/mkdir root)
+(define first-dir (path/join (path/canonicalize root) "first"))
+(define second-dir (path/join (path/canonicalize root) "second"))
+(define target (path/join first-dir "sample.txt"))
+(define created (path/join first-dir "new.txt"))
+
+(defun setup! (dir text)
+  (file/mkdir dir)
+  (file/write (path/join dir "sample.txt") text)
+  (file/write (path/join dir "AGENTS.md") (str "Instructions for " text)))
+
+(defun open-session (dir servers)
+  (:sessionId
+    (:result (query "new" "session/new" {:cwd dir :mcpServers servers}))))
+
+(defun begin-turn (sid input)
+  (send!
+    {:id 0
+     :method "session/prompt"
+     :params {:sessionId sid
+      :prompt (if (string? input)
+        (list {:type "text" :text input})
+        input)}}))
+
+(defun cancel! (sid)
+  (send! {:method "session/cancel" :params {:sessionId sid}}))
+
+(defun finish-turn (reason)
+  (check "original prompt settled once"
+    (receive!)
+    {:jsonrpc "2.0" :id 0 :result {:stopReason reason}}))
+
+(defun next-update (sid)
+  (let* ((frame (receive!)) (params (:params frame)))
+    (check "session update" (:method frame) "session/update")
+    (check "update scoped to session" (:sessionId params) sid)
+    (:update params)))
+
+(defun next-status (sid expected)
+  (let ((update (next-update sid)))
+    (check "tool status" (:status update) expected)
+    update))
+
+(defun reply-text (sid)
+  (let ((update (next-update sid)))
+    (check "text chunk" (:sessionUpdate update) "agent_message_chunk")
+    (finish-turn "end_turn")
+    (:text (:content update))))
+
+(defun text-turn (sid input)
+  (begin-turn sid input)
+  (reply-text sid))
+
+(defun request-approval (sid input)
+  (begin-turn sid input)
+  (let* ((start (next-status sid "pending"))
+         (frame (receive!))
+         (call (:toolCall (:params frame))))
+    (check "approval precedes action"
+      (:method frame)
+      "session/request_permission")
+    (check "session ID" (:sessionId (:params frame)) sid)
+    (check "proposed operation" call (dissoc start :sessionUpdate))
+    {:id (:id frame) :call call}))
+
+(defun check-result (sid req status)
+  (let ((update (next-status sid status)))
+    (check "same call ID" (:toolCallId update) (:toolCallId (:call req)))
+    (when (and (= status "completed") (:content (:call req)))
+      (check-false "success preserves the displayed diff"
+        (contains? update :content)))
+    (reply-text sid)
+    (:rawOutput update)))
+
+(defun check-read (sid dir expected)
+  (begin-turn sid "read")
+  (let ((call (next-status sid "in_progress")))
+    (check "read location"
+      (:locations call)
+      (list {:path (path/join dir "sample.txt") :line 1}))
+    (check-contains "read saved text"
+      (check-result sid {:call call} "completed")
+      expected)))
+
+(defun wait-for-start (dir)
+  (let loop ((remaining 200))
+    (unless (file/exists? (path/join dir "started"))
+      (when (= remaining 0) (error "Command did not start"))
+      (async/sleep 5)
+      (loop (- remaining 1)))))
+
+(defun server (name)
+  {:name name
+   :command "sh"
+   :args (list "-c"
+     "test -f sample.txt && test \"$FIXTURE\" = local && exec sema mcp --include docs")
+   :env (list {:name "FIXTURE" :value "local"})})
+
+(defun check-mcp-cancel! ()
+  (let* ((counter (path/join first-dir "started"))
+         (srv
+           {:name "local"
+            :command "sema"
+            :args (list (path/canonicalize (test-script "acp_mcp_fixture.sema")))
+            :env (list {:name "ACP_FIXTURE_COUNTER" :value counter})})
+         (sid (open-session first-dir (list srv))))
+    (let ((req (request-approval sid "external")))
+      (answer (:id req) "no")
+      (check-result sid req "failed")
+      (check-false "denied MCP call never reached the server"
+        (file/exists? counter)))
+    (let ((req (request-approval sid "external")))
+      (answer (:id req) "yes")
+      (next-status sid "in_progress")
+      (wait-for-start first-dir)
+      (cancel! sid)
+      (finish-turn "cancelled"))
+    (let ((req (request-approval sid "external")))
+      (check "cancelled MCP action was not retried" (file/read counter) "x")
+      (answer (:id req) "yes")
+      (next-status sid "in_progress")
+      (check-contains "fresh MCP connection after cancel"
+        (check-result sid req "completed")
+        "reconnected")
+      (check "one new invocation" (file/read counter) "xx"))
+    (query 4 "session/close" {:sessionId sid})
+    (file/delete counter)))
+
+(defun exercise! ()
+  (check "close capability"
+    (:agentCapabilities (:result (query 1 "initialize" {:protocolVersion 1})))
+    {:sessionCapabilities {:close {}}})
+  (for-each
+    (lambda (params)
+      (check "reject invalid session"
+        (:code (:error (query 1 "session/new" params)))
+        -32602))
+    (list {:cwd "." :mcpServers '()}
+      {:cwd first-dir}
+      {:cwd target :mcpServers '()}
+      {:cwd first-dir
+       :mcpServers (list {:type "http" :url "https://example.com"})}
+      {:cwd first-dir :mcpServers (list (server "a") (server "a"))}
+      {:cwd first-dir
+       :mcpServers (list (assoc (server "a") :env (list {:name "missing"})))}))
+  (check-mcp-cancel!)
+  (check "partial setup failure"
+    (:error
+      (query 1
+        "session/new"
+        {:cwd first-dir
+         :mcpServers (list (server "a")
+           (assoc (server "b") :command "/missing/fixture"))}))
+    {:code -32603 :message "MCP connection failed"})
+  (let* ((a (open-session first-dir (list (server "local"))))
+         (first-edit (request-approval a "edit"))
+         (b (open-session second-dir (list (server "local")))))
+    (check-false "unique sessions" (= a b))
+    (check "complete diff"
+      (:content (:call first-edit))
+      (list {:type "diff" :path target :oldText "before" :newText "after"}))
+    (cancel! b)
+    (check "second prompt rejected while waiting for permission"
+      (:code
+        (:error
+          (query 2
+            "session/prompt"
+            {:sessionId b :prompt (list {:type "text" :text "other"})})))
+      -33001)
+    (answer (:id first-edit) "no")
+    (check-contains "rejected edit"
+      (check-result a first-edit "failed")
+      "Permission denied")
+    (check "rejection has no effect" (file/read target) "before")
+
+    (check-read a first-dir "before")
+    (check-read b second-dir "different")
+    (check-contains "session project instructions"
+      (text-turn a "system")
+      "Instructions for before")
+    (check-contains "other session project instructions"
+      (text-turn b "system")
+      "Instructions for different")
+    (check-contains "history retained"
+      (text-turn a "history")
+      "Instructions for before")
+    (check-not-contains "other history isolated"
+      (text-turn b "history")
+      "Instructions for before")
+    (check-contains "resource link decoded"
+      (text-turn a
+        (list {:type "text" :text "preserve  "}
+          {:type "resource_link"
+           :name "sample"
+           :uri (str "file://" first-dir "/a%20b%2B%C3%B8")}
+          {:type "text" :text "last"}))
+      (str first-dir "/a b+ø"))
+    (check-contains "outside file URI remains a reference"
+      (text-turn a
+        (list {:type "resource_link" :name "x" :uri "file:///tmp/example.txt"}))
+      "outside workspace")
+    (check-contains "remote URI remains a reference"
+      (text-turn b
+        (list {:type "resource_link" :name "x" :uri "https://example.org/path"}))
+      "https://example.org/path")
+    (for-each
+      (lambda (block)
+        (begin-turn a (list {:type "text" :text "never started"} block))
+        (check "invalid block rejects entire prompt"
+          (:code (:error (receive!)))
+          -32602))
+      (list {:type "image" :data ""}
+        {:type "text" :text 4}
+        {:type "resource_link" :name "bad" :uri "file:///x%ZZ"}))
+    (begin-turn a "outside")
+    (next-status a "pending")
+    (next-status a "failed")
+    (check-not-contains "outside read blocked" (reply-text a) "outside marker")
+
+    (let ((req (request-approval a "edit")))
+      (file/write target "changed")
+      (answer (:id req) "yes")
+      (check-contains "stale proposal"
+        (check-result a req "failed")
+        "File changed")
+      (check "concurrent edit retained" (file/read target) "changed"))
+    (file/write target "before")
+    (let ((req (request-approval a "edit")))
+      (check-false "new call ID"
+        (= (:toolCallId (:call req)) (:toolCallId (:call first-edit))))
+      (answer (:id req) "yes")
+      (next-status a "in_progress")
+      (check-result a req "completed")
+      (check "approved edit" (file/read target) "after"))
+    (let ((req (request-approval a "write")))
+      (check "new file diff"
+        (:content (:call req))
+        (list {:type "diff" :path created :oldText nil :newText "created"}))
+      (cancel! a)
+      (finish-turn "cancelled")
+      (answer (:id req) "yes")
+      (check-contains "history repaired after cancel"
+        (text-turn a "history")
+        "write-file")
+      (check-false "late reply has no effect" (file/exists? created)))
+    (let ((req (request-approval a "write")))
+      (answer (:id req) "yes")
+      (next-status a "in_progress")
+      (check-result a req "completed")
+      (check "approved write" (file/read created) "created"))
+    (let ((req (request-approval b "command")))
+      (check "command directory" (:cwd (:rawInput (:call req))) second-dir)
+      (answer (:id req) "yes")
+      (next-status b "in_progress")
+      (let ((raw (check-result b req "failed")))
+        (check "shell exit" (:exit-code raw) 3)
+        (check "shell output" (:stdout raw) "different")))
+    (let ((req (request-approval b "sleep")))
+      (answer (:id req) "yes")
+      (next-status b "in_progress")
+      (wait-for-start second-dir)
+      (cancel! b)
+      (finish-turn "cancelled")
+      (check "can continue after cancel" (text-turn b "next") "Received next"))
+
+    (for-each
+      (lambda (sid)
+        (let ((req (request-approval sid "external")))
+          (check "MCP server and underlying operation"
+            (:rawInput (:call req))
+            {:server "local" :tool "docs" :arguments {:symbol "string/split"}})
+          (answer (:id req) "yes")
+          (next-status sid "in_progress")
+          (check-contains "real documentation"
+            (check-result sid req "completed")
+            "string/split")))
+      (list a b))
+    (begin-turn b "fail")
+    (check "provider diagnostics withheld"
+      (:error (receive!))
+      {:code -32603 :message "Agent turn failed"})
+    (check "can continue after error" (text-turn b "ok") "Received ok")
+
+    (request-approval b "write")
+    (send! {:id "close" :method "session/close" :params {:sessionId b}})
+    (finish-turn "cancelled")
+    (check "ordered close" (receive!) {:id "close" :jsonrpc "2.0" :result {}})
+    (check "idempotent close"
+      (:result (query 3 "session/close" {:sessionId b}))
+      {})
+    (begin-turn b "closed")
+    (check "unknown session"
+      (:error (receive!))
+      {:code -32002 :message "Session not found" :data {:sessionId b}})
+    (let ((req (request-approval a "sleep")))
+      (answer (:id req) "yes")
+      (next-status a "in_progress")
+      (wait-for-start first-dir)
+      (proc/close-stdin child)
+      (check "EOF during command"
+        (async/with-timeout 3000 (lambda () (proc/wait child)))
+        0)
+      (async/sleep 1100)
+      (check-false "cancel stopped child"
+        (file/exists? (path/join second-dir "leaked")))
+      (check-false "EOF stopped child"
+        (file/exists? (path/join first-dir "leaked"))))))
+
+(setup! first-dir "before")
+(setup! second-dir "different")
+(file/write (path/join root "outside.txt") "outside marker")
+(start-driver! "acp_agent_driver.sema")
+(try (exercise!) (catch e (fail! "agent" (str e))))
+(proc/close child)
+(for-each
+  (lambda (dir)
+    (for-each
+      (lambda (name)
+        (let ((path (path/join dir name)))
+          (when (file/exists? path) (file/delete path))))
+      '("sample.txt" "AGENTS.md" "new.txt" "started" "leaked"))
+    (shell "rmdir" dir))
+  (list first-dir second-dir))
+(file/delete (path/join root "outside.txt"))
+(shell "rmdir" root)
+(done)

@@ -1,0 +1,83 @@
+;; Explicit opt-in only. Running this file sends a small paid Haiku request
+;; sequence in a new temporary workspace. test.sema only discovers *_test.sema.
+(load "acp_client.sema")
+(unless (and (= (env "SEMA_CODER_LIVE") "1") (env "ANTHROPIC_API_KEY"))
+  (error
+    "Set SEMA_CODER_LIVE=1 and ANTHROPIC_API_KEY for the live Haiku smoke test"))
+
+(define coder (path/canonicalize (test-script "../coder.sema")))
+(define scratch (shell "mktemp" "-d"))
+(unless (= (:exit-code scratch) 0)
+  (error "Cannot create a temporary directory"))
+(define cwd (path/canonicalize (string/trim (:stdout scratch))))
+(define example (path/join cwd "example.txt"))
+(file/write example "before\n")
+
+(defun smoke-turn (sid id option)
+  (let* ((text
+           (str (if (= option "yes") "I approve a new attempt. " "")
+             "Read example.txt using read-file. Use edit-file to change before to after, keeping the newline. If denied stop and reply DECLINED. Otherwise verify with read-file and reply DONE. Use only these two tools."))
+         (blocks
+           (list {:type "text" :text text}
+             {:type "resource_link"
+              :name "example.txt"
+              :uri (str "file://" example)}))
+         (asked #f)
+         (streamed #f))
+    (send!
+      {:id id :method "session/prompt" :params {:sessionId sid :prompt blocks}})
+    (let loop ()
+      (let* ((frame (receive!)) (params (:params frame)))
+        (cond
+          ((= (:method frame) "session/update")
+            (when (= (:sessionUpdate (:update params)) "agent_message_chunk")
+              (set! streamed #t))
+            (loop))
+          ((= (:method frame) "session/request_permission")
+            ;; Abort on any unexpected action, including a second proposal.
+            (let ((call (:toolCall params)))
+              (unless
+                (and (not asked)
+                  (= (:sessionId params) sid)
+                  (= (:kind call) "edit")
+                  (equal? (:content call)
+                    (list
+                      {:type "diff"
+                       :path example
+                       :oldText "before\n"
+                       :newText "after\n"}))
+                  (= (file/read example) "before\n"))
+                (error "Unexpected permission request"))
+              (set! asked #t)
+              (answer (:id frame) option)
+              (loop)))
+          (else (check "prompt id" (:id frame) id)
+            (check "end of turn" (:stopReason (:result frame)) "end_turn")
+            (check-true "received permission request" asked)
+            (check-true "streamed text" streamed)
+            (check "expected saved text"
+              (file/read example)
+              (if (= option "no") "before\n" "after\n"))))))))
+
+(defun smoke! ()
+  (set! frame-timeout-ms 60000)
+  (set! child
+    (proc/spawn
+      (list "sema" coder "--" "acp" "--model" "claude-haiku-4-5-20251001")
+      {:cwd cwd}))
+  (query "init" "initialize" {:protocolVersion 1})
+  (let ((sid
+          (:sessionId
+            (:result (query 0 "session/new" {:cwd cwd :mcpServers '()})))))
+    (unless sid (error "Session creation failed"))
+    (smoke-turn sid 1 "no")
+    (smoke-turn sid 2 "yes")
+    (check "closed" (:result (query 3 "session/close" {:sessionId sid})) {}))
+  (proc/close-stdin child)
+  (check "clean exit" (async/with-timeout 3000 (lambda () (proc/wait child))) 0))
+
+(try (smoke!) (catch e (fail! "Haiku smoke" (get e :message "provider error"))))
+(when child (proc/close child))
+(file/delete example)
+(shell "rmdir" cwd)
+(done)

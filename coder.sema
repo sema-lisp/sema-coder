@@ -1,17 +1,16 @@
 #!/usr/bin/env sema
 ;; ── Sema Coder — a terminal coding agent written in Sema ──
 ;;
-;; Entry point: parse args, load config, build the agent, hand off to the
-;; TUI (on a TTY), one-shot mode (-p), or the plain line REPL (piped stdin).
+;; Dispatch ACP before terminal boot. Terminal modes load config, build the
+;; agent, then run the TUI, one-shot mode (-p), or the line REPL.
 ;; The modules live in src/ (load resolves relative to this file).
 ;;
 ;;   ./coder.sema                 ;; interactive (chmod +x, or: sema coder.sema)
+;;   ./coder.sema -- acp          ;; editor over stdio
 ;;   ./coder.sema -- -p "..."     ;; one-shot
 ;;   ./coder.sema -- -m <model>   ;; override model
 
 (load "src/cli.sema")
-(load "src/banner.sema")
-(load "src/tui.sema") ;; brings in commands, agent, tools, mcp, session, …
 
 (define VERSION "0.3.0")
 (define structured-one-shot #f)
@@ -44,6 +43,13 @@
     (when (:version cli)
       (println f"sema-coder ${VERSION}")
       (exit 0))
+
+    (when (:acp cli)
+      (load "src/acp/server.sema")
+      (exit (if (= (acp/main! VERSION (:model cli)) :eof) 0 1)))
+
+    (load "src/banner.sema")
+    (load "src/tui.sema")
 
     ;; not `provider`/`model` — those names would shadow the config constructors
     ;; init.sema calls on every load/hot-reload (same trap as `agent` below).

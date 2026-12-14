@@ -1,0 +1,212 @@
+;; ACP v1 carries one JSON-RPC 2.0 object per frame. Only the dispatcher
+;; accepts new work and settles incoming requests. A worker can send updates
+;; and wait for a peer request without blocking the next incoming frame.
+
+(defun acp/rpc-error (code message . data)
+  (let ((e {:code code :message message}))
+    {:error (if (null? data) e (assoc e :data (car data)))}))
+
+(defun acp/response (id body)
+  (assoc body :jsonrpc "2.0" :id id))
+
+(defun acp/id? (v)
+  (or (string? v)
+    (nil? v)
+    (and (= (type v) :int) (<= -9223372036854775808 v 9223372036854775807))))
+
+(defun acp/reply? (m)
+  (and (map? m)
+    (not (contains? m :method))
+    (if (contains? m :error)
+      (let ((e (:error m)))
+        (and (not (contains? m :result))
+          (map? e)
+          (= (type (:code e)) :int)
+          (string? (:message e))))
+      (contains? m :result))))
+
+(defun acp/classify (m)
+  "Never reply to a response, even a malformed one. A broken response
+   matching a pending request fails that request without granting permission."
+  (cond
+    ((not (map? m)) :invalid)
+    ((and (not (contains? m :method))
+       (or (contains? m :result) (contains? m :error)))
+      :reply)
+    ((or (not (= (:jsonrpc m) "2.0"))
+       (not (string? (:method m)))
+       (contains? m :result)
+       (contains? m :error)
+       (not (acp/id? (:id m))))
+      :invalid)
+    ((not (contains? m :id)) :notification)
+    (else :request)))
+
+(defun acp/connection ()
+  ;; The two peers own independent ID spaces. A client may send a request
+  ;; with the same ID as an outstanding request from the agent.
+  {:in (channel/new 16)
+   :out (channel/new 16)
+   :state (mutable-array/new 1 {:next 0 :pending {} :jobs {} :closed #f})})
+
+(defun acp/state (conn) (mutable-array/get (:state conn) 0))
+(defun acp/put! (conn k v)
+  (mutable-array/set! (:state conn) 0 (assoc (acp/state conn) k v)))
+
+(defun acp/send! (conn msg)
+  (when (:closed (acp/state conn)) (error "Connection closed"))
+  (channel/send (:out conn) msg))
+
+(defun acp/notify! (conn method params)
+  (acp/send! conn {:jsonrpc "2.0" :method method :params params}))
+
+(defun acp/forget! (conn id)
+  (let ((pending (:pending (acp/state conn))))
+    (when (contains? pending id)
+      (acp/put! conn :pending (dissoc pending id))
+      (channel/close (:reply (get pending id))))))
+
+(defun acp/forget-owner! (conn owner)
+  (let ((pending (:pending (acp/state conn))))
+    (for-each
+      (lambda (id)
+        (when (= (:owner (get pending id)) owner)
+          (acp/forget! conn id)))
+      (keys pending))))
+
+(defun acp/live? (scope)
+  ;; A fresh flag per request keeps stale callbacks inactive even if the
+  ;; client later reuses the same ID.
+  (and (mutable-array/get (:open scope) 0)
+    (not (:closed (acp/state (:conn scope))))))
+
+(defun acp/retire! (scope)
+  (mutable-array/set! (:open scope) 0 #f)
+  (acp/forget-owner! (:conn scope) (:id scope)))
+
+(defun acp/call! (scope method params timeout-ms)
+  "Call the peer from a worker. Return
+   the response envelope, or raise on timeout or disconnection."
+  (unless (acp/live? scope) (error "Inactive request"))
+  (let* ((conn (:conn scope))
+         (state (acp/state conn))
+         (n (+ (:next state) 1))
+         (id f"p${n}")
+         (reply (channel/new 1)))
+    (acp/put! conn :next n)
+    (acp/put! conn
+      :pending
+      (assoc (:pending state) id {:owner (:id scope) :reply reply}))
+    (try
+      (begin
+        (acp/send! conn {:jsonrpc "2.0" :id id :method method :params params})
+        (let ((answer
+                (async/with-timeout timeout-ms (lambda () (channel/recv reply)))))
+          (unless (and answer (acp/live? scope)) (error "Inactive request"))
+          answer))
+      (catch e (acp/forget! conn id) (throw e)))))
+
+(defun acp/receive-reply! (conn m)
+  (let* ((id (:id m)) (entry (get (:pending (acp/state conn)) id #f)))
+    (when entry
+      (let ((answer
+              (if (and (= (:jsonrpc m) "2.0") (acp/reply? m))
+                m
+                (acp/response id (acp/rpc-error -32600 "Invalid response")))))
+        (channel/send (:reply entry) answer)
+        (acp/forget! conn id)))))
+
+(defun acp/cancel! (conn id)
+  "Cancel the task before releasing its pending replies. The observer
+   still owns final settlement, including the race with normal completion."
+  (let ((job (get (:jobs (acp/state conn)) id #f)))
+    (and job
+      (async/cancel (:task job))
+      (begin
+        (acp/retire! (:scope job))
+        #t))))
+
+(defun acp/defer (run finish)
+  "RUN receives a request scope and executes as a child task. FINISH runs on the dispatcher with
+   {:value v}, {:cancelled #t} or {:failed #t} and returns the reply body."
+  {:run run :finish finish})
+
+(defun acp/start! (conn id deferred)
+  (let* ((scope {:conn conn :id id :open (mutable-array/new 1 #t)})
+         (task (async ((:run deferred) scope)))
+         (observer
+           (async
+             (let ((outcome
+                     (try
+                       {:value (await task)}
+                       (catch e
+                         (if (async/cancelled? task)
+                           {:cancelled #t}
+                           {:failed #t})))))
+               (unless (:closed (acp/state conn))
+                 (channel/send (:in conn)
+                   {:event :settled :id id :outcome outcome})))))
+         (job
+           {:task task
+            :scope scope
+            :observer observer
+            :finish (:finish deferred)}))
+    (acp/put! conn :jobs (assoc (:jobs (acp/state conn)) id job))))
+
+(defun acp/respond! (conn id body)
+  (acp/send! conn
+    (acp/response id
+      (if (acp/reply? body) body (acp/rpc-error -32603 "Internal error")))))
+
+(defun acp/settle! (conn id outcome)
+  (let* ((jobs (:jobs (acp/state conn))) (job (get jobs id #f)))
+    (when job
+      (acp/put! conn :jobs (dissoc jobs id))
+      (acp/retire! (:scope job))
+      (acp/respond! conn id (try ((:finish job) outcome) (catch e #f))))))
+
+(defun acp/request! (conn handlers m)
+  (let* ((id (:id m)) (jobs (:jobs (acp/state conn))))
+    (cond
+      ((contains? jobs id)
+        ;; Do not settle an already active request with a duplicate's error.
+        (acp/respond! conn nil (acp/rpc-error -32600 "Duplicate request ID")))
+      ((not (map? (get m :params {})))
+        (acp/respond! conn id (acp/rpc-error -32602 "Invalid params")))
+      ((>= (count jobs) 32)
+        (acp/respond! conn id (acp/rpc-error -33000 "Too many active requests")))
+      (else
+        (let ((body
+                (try
+                  ((:request handlers) conn id (:method m) (get m :params {}))
+                  (catch e #f))))
+          (if (and (map? body)
+              (procedure? (:run body))
+              (procedure? (:finish body)))
+            (acp/start! conn id body)
+            (acp/respond! conn id body)))))))
+
+(defun acp/dispatch! (conn handlers m)
+  (match (acp/classify m)
+    (:reply (acp/receive-reply! conn m))
+    (:request (acp/request! conn handlers m))
+    (:notification
+      (when (and (:notification handlers) (map? (get m :params {})))
+        (try
+          ((:notification handlers) conn (:method m) (get m :params {}))
+          (catch e nil))))
+    (_ (acp/respond! conn nil (acp/rpc-error -32600 "Invalid request")))))
+
+(defun acp/stop-jobs! (conn)
+  (acp/put! conn :closed #t)
+  (let ((jobs (vals (:jobs (acp/state conn)))))
+    (for-each
+      (lambda (job) (async/cancel (:task job)))
+      jobs)
+    (for-each
+      (lambda (id) (acp/forget! conn id))
+      (keys (:pending (acp/state conn))))
+    (for-each
+      (lambda (job) (try (await (:observer job)) (catch e nil)))
+      jobs)
+    (acp/put! conn :jobs {})))

@@ -1,6 +1,7 @@
 ;; cli.sema — command-line argument parsing + usage text.
 ;;
 ;; (parse-cli) → {:model "" :prompt #f|"…" :json #t|#f :help #t|#f :version #t|#f}.
+;; The acp verb also sets :acp #t.
 ;; A malformed or unknown option prints an error and exits — a typo'd flag
 ;; must not quietly start an interactive session.
 
@@ -30,6 +31,9 @@
             result))
         (let ((arg (car rem)) (rest (cdr rem)))
           (cond
+            ((and (= arg "acp") (not (:acp result)))
+              (set! result (assoc result :acp #t))
+              (loop rest))
             ((member arg (list "-h" "--help"))
               (set! result (assoc result :help #t))
               (loop rest))
@@ -59,12 +63,15 @@
               (exit 1))))))))
 
 (defun cli-options-validation-error (options)
-  (if (and (get options :json #f)
-      (not (get options :prompt #f))
-      (not (get options :help #f))
-      (not (get options :version #f)))
-    "--json requires --print"
-    #f))
+  (cond
+    ((and (:acp options) (or (:json options) (:prompt options)))
+      "acp cannot be combined with --print or --json")
+    ((and (get options :json #f)
+       (not (get options :prompt #f))
+       (not (get options :help #f))
+       (not (get options :version #f)))
+      "--json requires --print")
+    (else #f)))
 
 (defun one-shot-json-payload (status model effort usage elapsed-ms . rest)
   "Build the stable machine-readable one-shot result."
@@ -96,6 +103,8 @@
   (println "Sema Coder — a terminal coding agent written in Sema")
   (println "")
   (println "Usage: ./coder.sema [-- options]   (or: sema coder.sema)")
+  (println "")
+  (println "  ./coder.sema -- acp [--model <name>]   Run the ACP agent on stdio")
   (println "")
   (println "Options:")
   (println "  -m, --model <name>    Override the model")

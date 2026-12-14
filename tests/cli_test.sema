@@ -8,6 +8,12 @@
   (parse-args '())
   {:model "" :prompt #f :json #f :help #f :version #f})
 
+(check-true "ACP verb" (:acp (parse-args '("acp" "--model" "m"))))
+(check "ACP model" (:model (parse-args '("acp" "-m" "m"))) "m")
+(check-true "ACP owns stdin"
+  (cli-options-validation-error {:acp #t :prompt "test"}))
+(check-true "ACP owns stdout" (cli-options-validation-error {:acp #t :json #t}))
+
 (check "model flag" (:model (parse-args (list "-m" "gpt-x"))) "gpt-x")
 (check "model long flag" (:model (parse-args (list "--model" "gpt-x"))) "gpt-x")
 (check "print flag" (:prompt (parse-args (list "-p" "hi there"))) "hi there")

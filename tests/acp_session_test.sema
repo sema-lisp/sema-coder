@@ -1,0 +1,41 @@
+(load "harness.sema")
+(load "../src/acp/server.sema")
+
+;; The session owner must clean up even when the worker cannot unwind.
+(define s (acp/new-session "fixture" {:cwd (sys/cwd) :servers '()}))
+(define slot (:connecting s))
+(define parked (async (async/sleep 60000)))
+(mutable-array/set! slot 0 parked)
+(acp/disconnect! s)
+(check-true "disconnect cancels an unfinished handshake"
+  (async/cancelled? parked))
+(check-false "no pending handshake" (mutable-array/get slot 0))
+
+;; The handle has returned, but the worker has not registered it yet.
+(define late
+  (async (mcp/connect {:command "sema" :args ["mcp" "--include" "docs"]})))
+(define handle (await late))
+(mutable-array/set! slot 0 late)
+(acp/disconnect! s)
+(check-throws "late handle closed" (lambda () (mcp/tools->sema handle)))
+(acp/disconnect! s)
+(check "disconnect is idempotent" (acp/servers s) '())
+
+;; Count assistant tool rounds in the new turn only. Each batch counts once.
+(define batch {:role "assistant" :tool-calls (list {:id "one"} {:id "two"})})
+(define limit (:max-turns default-config))
+(define rounds (map (lambda (i) batch) (range limit)))
+(check "turn limit"
+  (acp/stop-reason '() {:messages rounds})
+  "max_turn_requests")
+(check "prior rounds excluded"
+  (acp/stop-reason (list batch) {:messages rounds})
+  "end_turn")
+
+;; The URI decoder must preserve literal plus signs and validate UTF-8.
+(check "escaped path" (acp/decode-path "/a+b%20%C3%B8") "/a+b ø")
+(for-each
+  (lambda (path)
+    (check-throws "invalid path escape" (lambda () (acp/decode-path path))))
+  '("/%" "/%2" "/%FF" "/%G0"))
+(done)

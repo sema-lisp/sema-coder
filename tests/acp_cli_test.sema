@@ -1,0 +1,41 @@
+;; Run the actual entry point without inheriting provider credentials.
+(load "acp_client.sema")
+(define coder (path/canonicalize (test-script "../coder.sema")))
+(define home (test-temp-path "acp-cli"))
+(file/mkdir home)
+(define command
+  (list "env"
+    "-i"
+    (str "PATH=" (env "PATH"))
+    (str "HOME=" home)
+    (str "XDG_CONFIG_HOME=" home)
+    "sema"
+    coder
+    "--"
+    "acp"))
+(for-each
+  (lambda (args)
+    (let ((result (apply shell (append command args))))
+      (check "invalid ACP invocation" (:exit-code result) 2)
+      (check "usage errors stay off stdout" (:stdout result) "")))
+  '(("--json") ("--print" "prompt")))
+
+(defun check-keyless (model key)
+  (set! child (proc/spawn (append command (list "--model" model))))
+  (set! buffer "")
+  (let ((init (:result (query 0 "initialize" {:protocolVersion 1}))))
+    (check "keyless initialize" (:protocolVersion init) 1)
+    (check "real agent name" (:name (:agentInfo init)) "sema-coder")
+    (check "no in-band login" (:authMethods init) '()))
+  (let ((failure (:error (query 1 "session/new" {:cwd home :mcpServers '()}))))
+    (check "auth error at session creation" (:code failure) -32000)
+    (check-contains "missing key identified" (:message failure) key))
+  (proc/close-stdin child)
+  (check "clean EOF" (async/with-timeout 3000 (lambda () (proc/wait child))) 0)
+  (check "no extra stdout" (str buffer (proc/read-stdout child)) "")
+  (proc/close child))
+(check-keyless "claude-haiku-4-5-20251001" "ANTHROPIC_API_KEY")
+(check-keyless "gpt-5.6-luna" "OPENAI_API_KEY")
+(check "no interactive config created" (file/list home) '())
+(shell "rmdir" home)
+(done)
