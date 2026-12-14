@@ -36,6 +36,26 @@
   (proc/close child))
 (check-keyless "claude-haiku-4-5-20251001" "ANTHROPIC_API_KEY")
 (check-keyless "gpt-5.6-luna" "OPENAI_API_KEY")
+
+;; SIGINT must exit cleanly (130) without triggering a fatal runtime error.
+(when (not (= (sys/os) "windows"))
+  (let ((pid-file (path/join home "acp.pid")))
+    (set! child
+      (proc/spawn
+        (append (list "sh" "-c" "echo $$ > \"$1\"; shift; exec \"$@\"" "_" pid-file)
+          command)))
+    (set! buffer "")
+    (check "initialize before SIGINT"
+      (:protocolVersion (:result (query 0 "initialize" {:protocolVersion 1})))
+      1)
+    (shell "kill" "-INT" (string/trim (file/read pid-file)))
+    (check "SIGINT exits 130"
+      (async/with-timeout 3000 (lambda () (proc/wait child)))
+      130)
+    (check "SIGINT leaves stderr clean" (proc/read-stderr child) "")
+    (proc/close child)
+    (file/delete pid-file)))
+
 (check "no interactive config created" (file/list home) '())
 (shell "rmdir" home)
 (done)
