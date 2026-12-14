@@ -119,9 +119,15 @@
 (defun center-h (row bw)
   (string/append (string/repeat " " (max 0 (quotient (- *cols* bw) 2))) row))
 
+(defun dim-backdrop-row (row)
+  "Strip existing ANSI styles and dim ROW so centered modals stand out."
+  (faint (term/strip row)))
+
 (defun overlay-center (base box)
   (let* ((n (length base)) (h (length box)) (top (max 0 (quotient (- n h) 2))))
-    (append (take top base) box (drop (min n (+ top h)) base))))
+    (append (map dim-backdrop-row (take top base))
+      box
+      (map dim-backdrop-row (drop (min n (+ top h)) base)))))
 
 ;; ── Key predicates (shared by both modals) ──
 

@@ -241,4 +241,18 @@
   (file/delete (session-path "alpha-1"))
   (file/delete (session-path "current-session")))
 
+(let* ((modal (accent "MODAL"))
+       (centered
+         (overlay-center (list (accent "top") "mid" (ok "bot"))
+           (list modal))))
+  (check "overlay-center dims rows above modal"
+    (nth centered 0)
+    (faint "top"))
+  (check "overlay-center preserves modal styling"
+    (nth centered 1)
+    modal)
+  (check "overlay-center dims rows below modal"
+    (nth centered 2)
+    (faint "bot")))
+
 (done)
