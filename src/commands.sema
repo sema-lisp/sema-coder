@@ -201,8 +201,7 @@
     warnings))
 
 (defun boot-config! ()
-  "Ensure init.sema exists, apply it, return the config value (defaults + an
-   emitted error on a broken file). The caller builds the agent."
+  "Apply init.sema. If it fails at boot there is no known good tool policy."
   (ensure-config!)
   (let ((r (apply-config! (config-path) default-config)))
     (if (:ok r)
@@ -210,8 +209,9 @@
         (emit-config-warnings! (:warnings r))
         (:ok r))
       (begin
-        (emit :error f"config: ${(:error r)} — using defaults")
-        (:cfg r)))))
+        (emit :error
+          f"config: ${(:error r)} — agent tools disabled until reload")
+        (assoc (:cfg r) :authorize-tool-call (lambda (request) :deny))))))
 
 (defun editor-command ()
   "The user's preferred editor: $VISUAL, then $EDITOR (may carry flags), or nil."
@@ -402,15 +402,15 @@
 (register-command! "tools"
   "List the agent's tools"
   (lambda (state args)
-    (let ((origins (mcp-tool-origins)))
+    (let ((records (agent-tool-records)))
       (for-each
-        (lambda (t)
-          (let ((srv (get origins (tool/name t) #f)))
+        (lambda (r)
+          (let ((srv (get r :server #f)) (t (:definition r)))
             (emit :line
               (string/append "    "
                 (accent (string/pad-right (tool/name t) 14))
                 (if srv (muted f"· mcp:${srv}") "")))))
-        (agent-tools))
+        records)
       (unless (null? *tool-name-collisions*)
         (emit :warn
           (string/append

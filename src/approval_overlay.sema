@@ -1,0 +1,146 @@
+;; The TUI has one active turn. Only its input pump can answer the request.
+;; Grants stay in memory and expire on session changes and agent rebuilds.
+(define *approval-agent* #f)
+(define *approval-grants* '())
+
+(defun reset-approvals! ()
+  (set! *approval-agent* *agent*)
+  (set! *approval-grants* '()))
+
+(defun approval/answers? (id)
+  (and *busy* (not *interrupt*) (= *active-turn-id* id)))
+
+(defun dismiss-approval! (id)
+  (when
+    (and (overlay-active?)
+      (= (:kind (overlay)) :approval)
+      (= (:turn-id (overlay)) id))
+    (let ((reply (:reply (overlay))))
+      (close-overlay!)
+      (channel/close reply))))
+
+(defun approval/tui-prompt (request)
+  (unless (eq? *agent* *approval-agent*) (reset-approvals!))
+  (let ((id *active-turn-id*)
+        (key (hash/sha256 (json/encode request))))
+    (cond
+      ((or (not (approval/answers? id)) (overlay-active?)) :deny)
+      ((member key *approval-grants*) :allow)
+      (else
+        (let ((reply (channel/new 1)))
+          (push-overlay!
+            {:kind :approval
+             :turn-id id
+             :reply reply
+             :request request
+             :choice 0
+             :scroll 0})
+          (try
+            (begin
+              ((current-turn-render))
+              (let ((answer (channel/recv reply)))
+                (cond
+                  ((not (approval/answers? id)) :deny)
+                  ((= answer :session)
+                    {:decision :allow
+                     :remember! (lambda ()
+                       (set! *approval-grants* (cons key *approval-grants*)))})
+                  ((= answer :allow) :allow)
+                  (else :deny))))
+            (catch e (dismiss-approval! id) (throw e))))))))
+
+(defun approval/lines (request width)
+  ;; Preserve spaces and escape control characters in the actual arguments.
+  ;; Split long lines in bounded chunks before measuring wide characters.
+  (let ((text
+          (string/append (json/encode (dissoc request :args))
+            "\n"
+            (json/encode-pretty (:args request)))))
+    (flat-map
+      (lambda (chunk)
+        (let ((prefix (clip-plain chunk width)))
+          (if (= prefix chunk)
+            (list chunk)
+            (list prefix
+              (string/slice chunk
+                (string/length prefix)
+                (string/length chunk))))))
+      (regex/find-all (str ".{1," width "}") (sanitize-terminal-text text)))))
+
+(defun approval/render (state layout)
+  (let* ((bw (:max-width layout))
+         (inner (- bw 4))
+         (height (max 1 (- (:rows layout) 5)))
+         (lines
+           (if (= (get state :width 0) inner)
+             (:lines state)
+             (approval/lines (:request state) inner)))
+         (limit (max 0 (- (length lines) height)))
+         (start (min limit (:scroll state)))
+         (n (:choice state))
+         (label (nth '("Deny" "Allow once" "Same in session") n))
+         (hint
+           (if (>= inner 50)
+             "← → select   Enter confirm   Esc deny   ↑↓ scroll"
+             "←→ Enter Esc ↑↓")))
+    (overlay-merge!
+      {:width inner :lines lines :limit limit :height height :scroll start})
+    (map #(center-h % bw)
+      (append
+        (list
+          (box-round
+            (clip-width
+              (if (> limit 0)
+                f" Allow? ${(+ start 1)}/${(+ limit 1)} "
+                " Allow tool? ")
+              (- bw 2))
+            bw))
+        (map #(box-row % inner) (take height (drop start lines)))
+        (list (box-sep bw)
+          (box-row
+            (accent
+              (if (>= inner 44)
+                (string/join
+                  (map-indexed (lambda (i s) (if (= n i) f"[${s}]" s))
+                    '("Deny" "Allow once" "Same call this session"))
+                  "  ")
+                label))
+            inner)
+          (box-row (muted hint) inner)
+          (box-round-bot bw))))))
+
+(defun approval/key (state k)
+  (let ((id (:turn-id state)))
+    (cond
+      ((not (approval/answers? id)) (dismiss-approval! id))
+      ((or (key-ctrl= k "c") (key-ctrl= k (action-ctrl-char :interrupt)))
+        (request-interrupt-for! id :stop))
+      ((key-name= k :esc) (dismiss-approval! id))
+      ((or (key-name= k :up)
+         (key-name= k :down)
+         (key-name= k :page-up)
+         (key-name= k :page-down))
+        (let ((delta
+                (match (:name k)
+                  (:up -1)
+                  (:down 1)
+                  (:page-up (- (get state :height 1)))
+                  (_ (get state :height 1)))))
+          (overlay-merge!
+            {:scroll (max 0 (min (get state :limit 0) (+ (:scroll state) delta)))})))
+      ;; Enter defaults to deny. Ignore paste, key repeats and key releases.
+      ((not (= (get k :event :press) :press)) nil)
+      ((key-name= k :left)
+        (overlay-merge! {:choice (max 0 (- (:choice state) 1))}))
+      ((key-name= k :right)
+        (overlay-merge! {:choice (min 2 (+ (:choice state) 1))}))
+      ((key-name= k :enter) (close-overlay!)
+        (channel/send (:reply state)
+          (nth '(:deny :allow :session) (:choice state)))))))
+
+(register-overlay!
+  (overlay-spec
+    {:kind :approval
+     :open (lambda (args) #f)
+     :render approval/render
+     :on-key approval/key}))

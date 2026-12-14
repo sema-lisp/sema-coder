@@ -1,0 +1,203 @@
+(load "harness.sema")
+(load "../src/commands.sema")
+
+(define root (test-temp-path "approval"))
+(file/mkdir root)
+(define target (path/join root "sample"))
+(file/write target "before")
+
+(defun invoke (a name args)
+  (tool/invoke (car (filter #(= (tool/name %) name) (agent/tools a))) args))
+
+(defun guarded (policy) (create-agent root "" {:authorize-tool-call policy}))
+
+(check "unchanged default" (:authorize-tool-call default-config) :allow)
+(check "ask validates"
+  (config-validation-error {:authorize-tool-call :ask})
+  nil)
+(check "policy validates"
+  (config-validation-error {:authorize-tool-call (lambda (r) :deny)})
+  nil)
+(check-contains "invalid policy"
+  (config-validation-error {:authorize-tool-call :maybe})
+  ":authorize-tool-call")
+(parameterize ((config-dir-override root)
+               (current-emit (lambda (kind text) nil)))
+  (file/write (config-path)
+    "(configure! (coder-config {:authorize-tool-call :maybe}))")
+  (let ((a (create-agent root "" (boot-config!))))
+    (check-throws "invalid startup config cannot silently remove restrictions"
+      (lambda () (invoke a "read-file" {:path "sample"}))))
+  (file/delete (config-path)))
+
+(define plain (create-agent root "" {}))
+(define asking (guarded :ask))
+(defun schemas (a)
+  (map
+    (lambda (t) (list (tool/name t) (tool/parameters t) (tool/description t)))
+    (agent/tools a)))
+(check "same tool names, schemas, defaults and descriptions"
+  (schemas asking)
+  (schemas plain))
+(check "guard creation leaves the original global bound"
+  bash
+  (nth (agent/tools plain) 3))
+(check-contains "reads work without prompting"
+  (invoke asking "read-file" {:path "sample"})
+  "before")
+(check-contains "directory reads work" (invoke asking "list-dir" {}) "sample")
+(check-contains "task inspection works" (invoke asking "task-list" {}) "[")
+(check-throws "no prompt available means deny"
+  (lambda () (invoke asking "write-file" {:path "new/x" :content "data"})))
+(check-false "no parent directory created"
+  (file/exists? (path/join root "new")))
+(define edit-args {:path "sample" :old_string "before" :new_string "after"})
+(check-throws "edit denied" (lambda () (invoke asking "edit-file" edit-args)))
+(check "contents intact" (file/read target) "before")
+(check-throws "bash denied"
+  (lambda () (invoke asking "bash" {:command "echo hi > marker"})))
+(check-throws "background bash denied"
+  (lambda ()
+    (invoke asking "bash" {:command "echo hi > marker" :background #t})))
+(check-throws "task stop denied"
+  (lambda () (invoke asking "task-stop" {:task_id "task-1"})))
+(check "no background task" *background-tasks* '())
+(check-false "no process side effect" (file/exists? (path/join root "marker")))
+
+(define seen #f)
+(define decision :deny)
+(define custom (guarded (lambda (r) (set! seen r) decision)))
+(check-throws "policy also sees read calls"
+  (lambda () (invoke custom "read-file" {:path "sample"})))
+(check "policy receives effective defaults"
+  seen
+  {:cwd root
+   :source :builtin
+   :tool "read-file"
+   :args {:path "sample" :offset 1 :limit 2000}})
+(for-each
+  (lambda (answer)
+    (set! decision answer)
+    (check-throws f"only :allow grants permission (${answer})"
+      (lambda () (invoke custom "edit-file" edit-args))))
+  (list #t #f nil "allow" :bad :ask {:decision :allow}))
+(check-throws "policy exception blocks the tool"
+  (lambda ()
+    (invoke (guarded (lambda (r) (error "no decision"))) "edit-file" edit-args)))
+(check "no edit leaked" (file/read target) "before")
+(set! decision :allow)
+(check-contains "approved edit" (invoke custom "edit-file" edit-args) "Edited")
+(check "canonical path" (:target seen) (path/canonicalize target))
+(check "edit executed" (file/read target) "after")
+(check-throws "another agent cannot change an earlier policy"
+  (lambda () (invoke asking "bash" {:command "true"})))
+(check-contains "unguarded agent still works"
+  (invoke plain "bash" {:command "echo plain"})
+  "plain")
+(define overwrite {:path "sample" :content "replacement"})
+(parameterize ((current-approval-prompt
+                 (lambda (r)
+                   (file/write target "other")
+                   :allow)))
+  (check-throws "revalidate file after waiting"
+    (lambda () (invoke asking "write-file" overwrite))))
+(check "stale approval cannot overwrite" (file/read target) "other")
+(parameterize ((current-approval-prompt
+                 (lambda (r)
+                   (set-workspace-root! ".")
+                   :allow)))
+  (check-throws "workspace switch invalidates approval"
+    (lambda () (invoke asking "write-file" overwrite))))
+(set-workspace-root! root)
+(check "original file intact" (file/read target) "other")
+
+(define calls 0)
+(deftool probe
+  "A counted tool"
+  {:value {:type :string :description "Text"}}
+  (lambda (value)
+    (set! calls (+ calls 1))
+    value))
+(register-tool! probe)
+(reconcile-servers!
+  (list (mcp-server "local" {:command "sema" :args ["mcp" "--include" "docs"]})))
+(check "local MCP server connects" (mcp-connect! "local") :connected)
+(define external (guarded (lambda (r) (set! seen r) decision)))
+(check-false "catalog stays local to the agent" list-external-tools)
+(check-false "dispatcher stays local to the agent" call-external-tool)
+(define names (map tool/name (agent/tools external)))
+(check-false "no direct custom invocation" (member "probe" names))
+(check-false "no direct MCP invocation" (member "docs" names))
+(check-true "plain agent retains direct invocation"
+  (member "docs" (map tool/name (agent/tools (create-agent root "" {})))))
+(define catalog (invoke external "list-external-tools" {}))
+(check-contains "includes custom schema" catalog "value")
+(check-contains "includes MCP schema" catalog "symbol")
+(define probe-call {:name "probe" :arguments {:value "hello"}})
+(define docs-call {:name "docs" :arguments {:symbol "string/split"}})
+(set! decision :deny)
+(check-throws "custom denied"
+  (lambda () (invoke external "call-external-tool" probe-call)))
+(check "custom origin" (:source seen) :custom)
+(check "custom handler never ran" calls 0)
+(check-throws "MCP denied"
+  (lambda () (invoke external "call-external-tool" docs-call)))
+(check "MCP permission describes the real operation"
+  seen
+  {:tool "docs"
+   :source :mcp
+   :server "local"
+   :cwd root
+   :args (:arguments docs-call)})
+(set! decision :allow)
+(check "custom approved"
+  (invoke external "call-external-tool" probe-call)
+  "hello")
+(check "custom handler ran once" calls 1)
+(check-contains "local MCP approved"
+  (invoke external "call-external-tool" docs-call)
+  "string/split")
+(check-throws "dispatcher cannot invoke built-ins"
+  (lambda ()
+    (invoke external "call-external-tool" {:name "bash" :arguments {}})))
+
+;; Blocking agent/run must report each denial and continue the same batch.
+(define batch
+  (list {:id "one" :name "bash" :arguments {:command "echo hi > marker"}}
+    {:id "two" :name "call-external-tool" :arguments probe-call}))
+(llm/define-provider :approval-batch
+  {:default-model "test"
+   :complete (lambda (req)
+     (if batch
+       (let ((calls batch))
+         (set! batch #f)
+         {:content "" :tool-calls calls})
+       {:content "done"}))})
+(define events '())
+(let* ((a (guarded (lambda (r) (if (= (:source r) :custom) :allow :deny))))
+       (result
+         (run-turn a
+           "two calls"
+           '()
+           (lambda (e) (set! events (cons e events)))
+           ""))
+       (history (:messages result)))
+  (check "batch returns to provider" (:response result) "done")
+  (check "denial keeps provider id" (:tool-call-id (nth history 2)) "one")
+  (check-contains "denial explains the failure"
+    (:content (nth history 2))
+    "Permission denied")
+  (check "external result keeps provider id"
+    (:tool-call-id (nth history 3))
+    "two")
+  (check "external result" (:content (nth history 3)) "hello")
+  (check "only one more external call" calls 2)
+  (check "one failed end and one successful end"
+    (map :error (filter #(= (:event %) "end") (reverse events)))
+    '(#t #f))
+  (check-false "denied command never started"
+    (file/exists? (path/join root "marker"))))
+(mcp-reset!)
+(file/delete target)
+(shell "rmdir" root)
+(done)

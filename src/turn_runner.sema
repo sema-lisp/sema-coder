@@ -1,0 +1,55 @@
+;; One provider turn. The caller owns its task, termination and presentation.
+;; Keep capture local so a callback from a previous turn cannot change history.
+(load "turn.sema")
+
+(defun turn/new (id input prior live? tool! text!)
+  (let ((partial #f) (chunks '()) (chars 0) (open #t))
+    (define (current?) (and open (live?)))
+    (define (round-text) (string/join (reverse chunks) ""))
+    (define (tool event)
+      (when (current?)
+        ;; Previous rounds are already in the provider's partial history.
+        (when (= (:event event) "start")
+          (set! chunks '())
+          (set! chars 0))
+        (tool! event)))
+    (define (text delta)
+      (when (and (current?) (not (= delta "")))
+        (set! chunks (cons delta chunks))
+        (set! chars (+ chars (string/length delta)))
+        (text! delta)))
+    (define (run runner a effort)
+      (runner a
+        input
+        prior
+        tool
+        text
+        ;; This callback also runs in cancellation teardown and cannot park.
+        (lambda (p) (set! partial p))
+        effort))
+    (define (settle outcome)
+      (set! open #f)
+      (let* ((result (:result outcome))
+             (status
+               (cond
+                 (result :completed)
+                 ((:cancelled outcome) :interrupted)
+                 (else :failed)))
+             (history
+               (match status
+                 (:completed (:messages result))
+                 (:interrupted
+                   (interrupted-turn-messages prior
+                     input
+                     partial
+                     (round-text)
+                     id))
+                 (_ (failed-turn-messages prior input partial (round-text) id)))))
+        {:status status :messages (continued-turn-messages prior history)}))
+    {:run run
+     :settle settle
+     :tool tool
+     :text text
+     :round-text round-text
+     :chars (lambda () chars)
+     :partial (lambda () partial)}))

@@ -42,45 +42,103 @@
    lifecycle results or stop the background monitor."
   (try ((current-background-task-change)) (catch e nil)))
 
-(deftool read-file
+;; Keep each schema and handler in one declaration. Sema binds tool arguments
+;; by the lambda's parameter names. A variadic wrapper loses those names.
+(define *builtin-tools* '())
+(define *builtin-guards* {})
+
+;; deftool binds a global even inside a function. Restore it immediately
+;; so only the new agent gets the tool and its captured policy.
+(defmacro agent-local-tool (name description schema handler)
+  `(let* ((saved ,name)
+         (wrapped (deftool ,name ,description ,schema ,handler)))
+    (set! ,name saved)
+    wrapped))
+
+(defun tool-root (ctx) (if ctx (:cwd ctx) workspace-root))
+
+(defun tool-failure (ctx message)
+  ;; Protocol clients need a failed tool result. Preserve terminal tool text.
+  (if ctx (error message) message))
+
+(defun tool-error-detail (ctx e)
+  ;; Never put the interpreter stack into an editor update.
+  (if ctx (get e :message "Tool failed") e))
+
+(defun tool-finish (ctx value)
+  (when ctx ((:result! ctx) value))
+  value)
+
+(defmacro define-coder-tool (name description schema handler)
+  (let* ((params (cdr (nth handler 1)))
+         (fields
+           (map (lambda (p) `(list ,(string->keyword (symbol->string p)) ,p))
+             params)))
+    `(let* ((impl ,handler)
+           (original
+             (deftool ,name
+               ,description
+               ,schema
+               (lambda ,params (impl #f ,@params)))))
+      (set! *builtin-tools* (append *builtin-tools* (list original)))
+      (set! *builtin-guards*
+        (assoc *builtin-guards*
+          (tool/name original)
+            (lambda (authorize!)
+              (agent-local-tool ,name
+                (tool/description original)
+                (tool/parameters original)
+                (lambda ,params
+                  (let ((ctx
+                          (authorize! (tool/name original)
+                            (map/from-entries (list ,@fields)))))
+                    (tool-finish ctx (impl ctx ,@params)))))))))))
+
+(define-coder-tool read-file
   "Read a file and return its contents with line numbers. Always read a file before editing it. Reads up to 2000 lines from the top by default; pass offset/limit to page through a larger file."
   {:path {:type :string
     :description "Path to the file to read (relative to the workspace)"}
    :offset {:type :integer
-    :description "1-based line to start reading from (optional; default 1)" :default 1}
+    :description "1-based line to start reading from (optional; default 1)"
+    :default 1}
    :limit {:type :integer
-    :description "Maximum number of lines to read (optional; default 2000)" :default 2000}}
-  (lambda (path offset limit)
+    :description "Maximum number of lines to read (optional; default 2000)"
+    :default 2000}}
+  (lambda (ctx path offset limit)
     (try
-      (let* ((resolved (resolve-path workspace-root path))
+      (let* ((resolved (resolve-path (tool-root ctx) path))
              (size
                (if (file/exists? resolved)
                  (get (file/info resolved) :size 0)
                  -1)))
         (cond
-          ((< size 0) f"Error: File not found: ${path}")
+          ((< size 0) (tool-failure ctx f"Error: File not found: ${path}"))
           ;; file/read loads the whole file before offset/limit apply, so a huge
           ;; file is refused up front instead of read and then truncated.
           ((> size MAX-READ-BYTES)
-            f"Error: ${path} is ${size} bytes, above the ${MAX-READ-BYTES}-byte read limit. Use grep to locate what you need, or bash (head, sed -n) to read a slice.")
+            (tool-failure ctx
+              f"Error: ${path} is ${size} bytes, above the ${MAX-READ-BYTES}-byte read limit. Use grep to locate what you need, or bash (head, sed -n) to read a slice."))
           (else
             (let ((text (file/read resolved)))
               (if (string/contains? text "\0")
-                f"Error: ${path} is a binary file (contains NUL bytes)."
+                (tool-failure ctx
+                  f"Error: ${path} is a binary file (contains NUL bytes).")
                 ;; numbered-window pages the file with true line numbers; the char cap
                 ;; is a backstop against a few lines too long for the line window.
                 (truncate-chars
                   (numbered-window text offset limit MAX-READ-LINES)
                   MAX-READ-CHARS))))))
-      (catch e f"Error reading file ${path}: ${e}"))))
+      (catch e
+        (tool-failure ctx
+          f"Error reading file ${path}: ${(tool-error-detail ctx e)}")))))
 
-(deftool write-file
+(define-coder-tool write-file
   "Create or overwrite a file. Creates parent directories automatically."
   {:path {:type :string :description "Path to write (relative to the workspace)"}
    :content {:type :string :description "Content to write"}}
-  (lambda (path content)
+  (lambda (ctx path content)
     (try
-      (let* ((resolved (resolve-path workspace-root path))
+      (let* ((resolved (resolve-path (tool-root ctx) path))
              ;; Flag an overwrite so a blind clobber is visible (unlike edit-file,
              ;; write-file needs no prior read).
              (existed (file/exists? resolved))
@@ -93,7 +151,9 @@
         (if existed
           f"Overwrote existing ${path} (${(string/length content)} chars, was ${old-size} bytes)"
           f"Wrote ${(string/length content)} chars to ${path}"))
-      (catch e f"Error writing file ${path}: ${e}"))))
+      (catch e
+        (tool-failure ctx
+          f"Error writing file ${path}: ${(tool-error-detail ctx e)}")))))
 
 (defun count-occurrences (haystack needle)
   "Count non-overlapping matches in one scan; index-of loops rescan UTF-8 prefixes."
@@ -153,22 +213,27 @@
         (list f"… +${(- (length all) MAX-DIFF-LINES)} more lines"))
       all)))
 
-(deftool edit-file
+(define-coder-tool edit-file
   "Edit a file by replacing an exact string match. You MUST read the file first. old_string must match exactly (including whitespace) and, unless replace_all is set, appear exactly once."
   {:path {:type :string :description "Path to edit (relative to the workspace)"}
    :old_string {:type :string :description "Exact string to find"}
    :new_string {:type :string :description "Replacement string"}
    :replace_all {:type :boolean
-    :description "Replace every occurrence instead of requiring a unique match (optional)" :default #f}}
-  (lambda (path old_string new_string replace_all)
+    :description "Replace every occurrence instead of requiring a unique match (optional)"
+    :default #f}}
+  (lambda (ctx path old_string new_string replace_all)
     (try
-      (let ((resolved (resolve-path workspace-root path)))
+      (let ((resolved (resolve-path (tool-root ctx) path)))
         (if (not (file/exists? resolved))
-          f"Error: File not found: ${path}"
-          (let* ((content (file/read resolved))
-                 (r (apply-edit content old_string new_string replace_all)))
+          (tool-failure ctx f"Error: File not found: ${path}")
+          (let* ((proposal (and ctx (:proposal ctx)))
+                 (content (if proposal (:oldText proposal) (file/read resolved)))
+                 (r
+                   (if proposal
+                     (:edit proposal)
+                     (apply-edit content old_string new_string replace_all))))
             (if (:error r)
-              f"Error: ${(:error r)} (${path})"
+              (tool-failure ctx f"Error: ${(:error r)} (${path})")
               (begin
                 (file/write resolved (:text r))
                 (let ((n (:count r)))
@@ -177,7 +242,9 @@
                       f"Edited ${path} (${n} replacement${(if (= n 1) "" "s")})"
                       (edit-diff content old_string new_string replace_all))
                     "\n")))))))
-      (catch e f"Error editing file ${path}: ${e}"))))
+      (catch e
+        (tool-failure ctx
+          f"Error editing file ${path}: ${(tool-error-detail ctx e)}")))))
 
 ;; ── Shell-backed tools ───────────────────────────────────────────
 
@@ -233,7 +300,7 @@
     (filter #(not (= % handle)) *foreground-process-handles*)))
 
 (defun stop-active-foreground-processes! ()
-  "Stop foreground bash processes before their owning agent task is cancelled."
+  "Stop foreground bash processes after requesting cancellation of their owner."
   (let ((handles *foreground-process-handles*))
     ;; Clear first so a concurrent or repeated interrupt is idempotent.
     (set! *foreground-process-handles* '())
@@ -575,48 +642,86 @@
   (set! *background-tasks* '())
   (set! *background-task-seq* 0))
 
-(defun run-in-workspace-timed (command timeout-ms)
+(defun stop-owned-process! (slot)
+  (let ((h (mutable-array/get slot 0)))
+    (when h
+      (mutable-array/set! slot 0 #f)
+      (try (terminate-proc! h) (catch e nil))
+      (try (proc/close h) (catch e nil)))))
+
+(defun run-in-workspace-timed (command timeout-ms . context)
   "Like run-in-workspace but kills COMMAND after TIMEOUT-MS. Spawned via proc/*
    so stdout/stderr can be drained without pipe backpressure. Capture is bounded,
    and timeout cancellation kills the process group on Unix (the direct child
    elsewhere). Returns {:stdout :stderr :exit-code :timed-out}."
-  (let ((h (proc/spawn (system-shell-argv command) {:cwd workspace-root}))
-        (deadline (+ (time-ms) timeout-ms)))
-    (register-foreground-process! h)
+  (let* ((ctx (and (not (null? context)) (car context)))
+         (slot (and ctx (:process ctx)))
+         (h (proc/spawn (system-shell-argv command) {:cwd (tool-root ctx)}))
+         (release!
+           (lambda ()
+             (if slot
+               (mutable-array/set! slot 0 #f)
+               (forget-foreground-process! h))))
+         (deadline (+ (time-ms) timeout-ms)))
+    (if slot (mutable-array/set! slot 0 h) (register-foreground-process! h))
     (try
-      (let loop ((out "") (err ""))
-        (let ((out2 (append-captured out (proc/read-stdout h)))
-              (err2 (append-captured err (proc/read-stderr h)))
-              (code (proc/exit-code h)))
-          (cond
-            (code (proc/wait h) ;; let the reader threads flush the tail
-              (let ((result
-                      {:stdout (append-captured out2 (proc/read-stdout h))
-                       :stderr (append-captured err2 (proc/read-stderr h))
-                       :exit-code code
-                       :timed-out #f}))
-                (forget-foreground-process! h)
-                (proc/close h)
-                result))
-            ((>= (time-ms) deadline) (forget-foreground-process! h)
-              (terminate-proc! h)
-              (try (proc/close h) (catch close-error nil))
-              {:stdout out2
-               :stderr err2
-               :exit-code -1
-               :timed-out #t})
-            (else (async/sleep (min 15 (max 0 (- deadline (time-ms)))))
-              (loop out2 err2)))))
+      (begin
+        (when slot (proc/close-stdin h))
+        (let loop ((out "") (err ""))
+          (let ((out2 (append-captured out (proc/read-stdout h)))
+                (err2 (append-captured err (proc/read-stderr h)))
+                (code (proc/exit-code h)))
+            (cond
+              (code (proc/wait h) ;; let the reader threads flush the tail
+                (let ((result
+                        {:stdout (append-captured out2 (proc/read-stdout h))
+                         :stderr (append-captured err2 (proc/read-stderr h))
+                         :exit-code code
+                         :timed-out #f}))
+                  (release!)
+                  (proc/close h)
+                  result))
+              ((>= (time-ms) deadline) (terminate-proc! h)
+                (release!)
+                (try (proc/close h) (catch close-error nil))
+                {:stdout out2
+                 :stderr err2
+                 :exit-code -1
+                 :timed-out #t})
+              (else (async/sleep (min 15 (max 0 (- deadline (time-ms)))))
+                (loop out2 err2))))))
       (catch e
-        ;; Clean up ordinary failures here. User interruption calls
-        ;; stop-active-foreground-processes! before cancelling the agent task,
-        ;; because cancellation does not unwind this catch path.
-        (forget-foreground-process! h)
+        ;; Cancellation can skip this handler. The turn owner also stops
+        ;; any remaining process after cancelling the agent.
+        (release!)
         (try (terminate-proc! h) (catch terminate-error nil))
         (try (proc/close h) (catch close-error nil))
         (throw e)))))
 
-(deftool bash
+(defun run-foreground-command (ctx command timeout)
+  (let* ((tmo
+           (if (and (number? timeout) (> timeout 0))
+             (* timeout 1000)
+             DEFAULT-BASH-TIMEOUT-MS))
+         (result (run-in-workspace-timed command tmo ctx))
+         (out (:stdout result))
+         (err (:stderr result))
+         (code (:exit-code result))
+         (parts
+           (append (if (= (string/trim out) "") '() (list out))
+             (if (= (string/trim err) "") '() (list f"stderr:\n${err}"))
+             (if (:timed-out result)
+               (list
+                 f"[timed out after ${(quotient tmo 1000)}s — process killed]")
+               (if (= code 0) '() (list f"Exit code: ${code}"))))))
+    (when ctx ((:process-result! ctx) result))
+    (if (null? parts)
+      "Command completed successfully (no output)."
+      (-> (string/join parts "\n")
+        (truncate-chars MAX-OUTPUT-CHARS)
+        (truncate-lines MAX-OUTPUT-LINES)))))
+
+(define-coder-tool bash
   "Run a shell command in the workspace. Foreground commands return stdout, stderr, and exit code and are killed after 120s by default. Set background=true for servers, watchers, or independent long-running commands; this returns a task id immediately. Use task-output to inspect it and task-stop to end it. Background stdin is closed. Do not background a command whose result is required before the next step."
   {:command {:type :string :description "The shell command to run"}
    :timeout {:type :integer
@@ -625,34 +730,15 @@
    :background {:type :boolean
     :description "Run as an application-owned background task and return its task id immediately (optional; default false)"
     :default #f}}
-  (lambda (command timeout background)
+  (lambda (ctx command timeout background)
     (try
       (if background
         (json/encode-pretty
           (background-task-summary (start-background-task! command)))
-        (let* ((tmo
-                 (if (and (number? timeout) (> timeout 0))
-                   (* timeout 1000)
-                   DEFAULT-BASH-TIMEOUT-MS))
-               (result (run-in-workspace-timed command tmo))
-               (out (:stdout result))
-               (err (:stderr result))
-               (code (:exit-code result))
-               (parts
-                 (append (if (= (string/trim out) "") '() (list out))
-                   (if (= (string/trim err) "") '() (list f"stderr:\n${err}"))
-                   (if (:timed-out result)
-                     (list
-                       f"[timed out after ${(quotient tmo 1000)}s — process killed]")
-                     (if (= code 0) '() (list f"Exit code: ${code}"))))))
-          (if (null? parts)
-            "Command completed successfully (no output)."
-            (-> (string/join parts "\n")
-              (truncate-chars MAX-OUTPUT-CHARS)
-              (truncate-lines MAX-OUTPUT-LINES)))))
+        (run-foreground-command ctx command timeout))
       (catch e f"Error running command: ${e}"))))
 
-(deftool task-output
+(define-coder-tool task-output
   "Read retained stdout, stderr, and status for a background bash task. Set wait=true to wait up to timeout seconds for a terminal state. A running status after the deadline is not success; poll again. Output retains a bounded head and tail and reports truncation."
   {:task_id {:type :string :description "Task id returned by bash with background=true"}
    :wait {:type :boolean
@@ -661,7 +747,7 @@
    :timeout {:type :integer
     :description "Maximum seconds to wait when wait=true (optional; default 30)"
     :default 30}}
-  (lambda (task_id wait timeout)
+  (lambda (ctx task_id wait timeout)
     (let* ((seconds (if (and (number? timeout) (> timeout 0)) timeout 30))
            (task
              (if wait
@@ -673,17 +759,17 @@
         (json/encode-pretty (background-task-output-state task))
         f"Error: No background task ${task_id}"))))
 
-(deftool task-list
+(define-coder-tool task-list
   "List background bash tasks in this Sema Coder process. Use task-output for retained output and task-stop to terminate one."
   {}
-  (lambda ()
+  (lambda (ctx)
     (poll-background-tasks!)
     (json/encode-pretty (background-task-summaries))))
 
-(deftool task-stop
+(define-coder-tool task-stop
   "Terminate a background bash task and return its final retained output and status. On Unix, termination includes descendant processes."
   {:task_id {:type :string :description "Task id returned by bash with background=true"}}
-  (lambda (task_id)
+  (lambda (ctx task_id)
     (if-let (task (stop-background-task! task_id))
       (json/encode-pretty (background-task-output-state task))
       f"Error: No background task ${task_id}")))
@@ -710,21 +796,23 @@
     (apply shell (search-argv :rg pattern target ignore-case glob))
     (catch e (apply shell (search-argv :grep pattern target ignore-case glob)))))
 
-(deftool grep
+(define-coder-tool grep
   "Search file contents for a pattern (regex). Returns matching lines with paths and line numbers. Prefers ripgrep, falls back to grep."
   {:pattern {:type :string :description "Search pattern (text or regex)"}
    :path {:type :string
-    :description "Directory or file to search (default: workspace root)" :default "."}
+    :description "Directory or file to search (default: workspace root)"
+    :default "."}
    :ignore_case {:type :boolean :description "Case-insensitive match (optional)" :default #f}
    :glob {:type :string
-    :description "Only search files matching this glob, e.g. '*.rs' (optional)" :optional #t}}
-  (lambda (pattern path ignore_case glob)
+    :description "Only search files matching this glob, e.g. '*.rs' (optional)"
+    :optional #t}}
+  (lambda (ctx pattern path ignore_case glob)
     (if (or (nil? pattern) (= pattern ""))
-      "Error: pattern is required"
+      (tool-failure ctx "Error: pattern is required")
       (try
         (let* ((result
                  (search-workspace pattern
-                   (resolve-dir workspace-root path)
+                   (resolve-dir (tool-root ctx) path)
                    ignore_case
                    glob))
                (out (string/trim (:stdout result)))
@@ -734,20 +822,23 @@
               (truncate-chars (truncate-lines out MAX-MATCH-LINES)
                 MAX-OUTPUT-CHARS))
             ((= err "") "No matches found.")
-            (else f"Error searching: ${err}")))
-        (catch e f"Error searching: ${e}")))))
+            (else (tool-failure ctx f"Error searching: ${err}"))))
+        (catch e
+          (tool-failure ctx f"Error searching: ${(tool-error-detail ctx e)}"))))))
 
-(deftool find-files
+(define-coder-tool find-files
   "Find files by glob pattern. Skips .git, node_modules, target."
   {:pattern {:type :string :description "Glob (e.g. '*.rs', 'Cargo.toml')"}
-   :path {:type :string :description "Directory to search (default: workspace root)" :default "."}}
-  (lambda (pattern path)
+   :path {:type :string
+    :description "Directory to search (default: workspace root)"
+    :default "."}}
+  (lambda (ctx pattern path)
     (if (or (nil? pattern) (= pattern ""))
-      "Error: pattern is required"
+      (tool-failure ctx "Error: pattern is required")
       (try
         (let* ((result
                  (shell "find"
-                   (resolve-dir workspace-root path)
+                   (resolve-dir (tool-root ctx) path)
                    "-name"
                    pattern
                    "-not"
@@ -761,25 +852,32 @@
                    "*/target/*"))
                (out (string/trim (:stdout result))))
           (if (= out "") "No files found." (truncate-lines out MAX-FIND-LINES)))
-        (catch e f"Error finding files: ${e}")))))
+        (catch e
+          (tool-failure ctx
+            f"Error finding files: ${(tool-error-detail ctx e)}"))))))
 
-(deftool list-dir
+(define-coder-tool list-dir
   "List directory contents with types and sizes."
-  {:path {:type :string :description "Directory to list (default: workspace root)" :default "."}}
-  (lambda (path)
+  {:path {:type :string
+    :description "Directory to list (default: workspace root)"
+    :default "."}}
+  (lambda (ctx path)
     (try
-      (let* ((result (shell "ls" "-la" (resolve-dir workspace-root path)))
+      (let* ((result (shell "ls" "-la" (resolve-dir (tool-root ctx) path)))
              (out (string/trim (:stdout result)))
              (err (string/trim (:stderr result))))
         (cond
           ((not (= out "")) out)
-          ((= err "") f"Error: Directory empty or not found: ${path}")
-          (else f"Error listing directory ${path}: ${err}")))
-      (catch e f"Error listing directory ${path}: ${e}"))))
+          ((= err "")
+            (tool-failure ctx f"Error: Directory empty or not found: ${path}"))
+          (else (tool-failure ctx f"Error listing directory ${path}: ${err}"))))
+      (catch e
+        (tool-failure ctx
+          f"Error listing directory ${path}: ${(tool-error-detail ctx e)}")))))
 
 ;; ── Tool registry ────────────────────────────────────────────────
 ;; all-tools reads this registry, so no hand-synced list drifts. Built-ins
-;; register once (below); tools loaded by autoload-tools! fill a
+;; register once at declaration time. Tools loaded by autoload-tools! fill a
 ;; separate resettable layer, so re-loading a tools/ dir can't duplicate and a
 ;; deleted tool file drops its tool — reconcile semantics, like config commands.
 ;;
@@ -788,7 +886,6 @@
 ;; tools programmatically, but the host has no such primitive and that's the
 ;; Forge feature (Tier 2, deferred) — the registry itself needs none of it.
 
-(define *builtin-tools* '()) ;; the app's own tools; registered once at load
 (define *autoloaded-tools* '()) ;; from a tools/ dir; reset before each pass
 
 (defun upsert-tool (tools t)
@@ -796,9 +893,6 @@
    re-registration updates in place instead of duplicating."
   (append (filter (lambda (x) (not (= (tool/name x) (tool/name t)))) tools)
     (list t)))
-
-(defun register-builtin-tool! (t)
-  (set! *builtin-tools* (upsert-tool *builtin-tools* t)))
 
 (defun register-tool! (t)
   "Register T into the autoloaded layer — the call a tools/*.sema file makes
@@ -838,17 +932,3 @@
       '()
       (sort (file/list dir)))
     '()))
-
-;; Register the built-in tools into the registry (once, at load).
-(for-each
-  register-builtin-tool!
-  (list read-file
-    write-file
-    edit-file
-    bash
-    task-output
-    task-list
-    task-stop
-    grep
-    find-files
-    list-dir))

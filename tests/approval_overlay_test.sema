@@ -1,0 +1,134 @@
+(load "harness.sema")
+(load "../src/tui.sema")
+
+(define root (test-temp-path "approval-ui"))
+(file/mkdir root)
+(define target (path/join root "sample"))
+(define cfg {:authorize-tool-call :ask})
+;; Drive the real agent/run loop without a network or an API key.
+(define pending-call #f)
+(llm/define-provider :approval-test
+  {:default-model "test"
+   :complete (lambda (req)
+     (if pending-call
+       (let ((call pending-call))
+         (set! pending-call #f)
+         {:content "" :tool-calls (list call)})
+       {:content "done"}))})
+(set! *agent* (create-agent root "test" cfg))
+
+(define prompts 0)
+(define response #f)
+(define last-prompt #f)
+(defun run-request (content keys)
+  (set! response #f)
+  (set! *messages* '())
+  (set! pending-call
+    {:name "write-file"
+     :id "write-1"
+     :arguments {:path "sample" :content content}})
+  (parameterize ((current-turn-render (lambda () nil))
+                 (current-turn-pump
+                   (lambda (turn)
+                     (let loop ((ticks 0))
+                       (when
+                         (and (async/pending? turn)
+                           (not (overlay-active?))
+                           (< ticks 200))
+                         (async/sleep 1)
+                         (loop (+ ticks 1))))
+                     (when (overlay-active?)
+                       (set! prompts (+ prompts 1))
+                       (set! last-prompt
+                         (string/join (map term/strip (overlay-rows)) "\n"))
+                       (for-each
+                         (lambda (k) (if (procedure? k) (k) (handle-key k)))
+                         keys))
+                     (when (overlay-active?)
+                       (fail! "approval still pending"
+                         "input did not settle it")
+                       (request-interrupt!)))))
+    (let ((status (:status (run-one-agent-turn! "write" :user))))
+      (when (= status :completed)
+        (let ((result (nth *messages* 2)))
+          (check "response correlated with provider call"
+            (:tool-call-id result)
+            "write-1")
+          (set! response (:content result))))
+      status)))
+
+(define right {:kind :key :name :right})
+(define enter {:kind :key :name :enter})
+(define esc {:kind :key :name :esc})
+(define once (list right enter))
+(define remember (list right right enter))
+(check "denial lets turn finish"
+  (run-request "initial"
+    (list {:kind :paste :text "yes"}
+      (assoc right :event :repeat)
+      (assoc right :event :release)
+      enter))
+  :completed)
+(check-contains "default is deny" response "Permission denied")
+(check-contains "shows target tool" last-prompt "write-file")
+(check-contains "shows content" last-prompt "initial")
+(check-contains "shows the default choice" last-prompt "[Deny]")
+(check-false "denied file absent" (file/exists? target))
+(check "allow once" (run-request "approved" once) :completed)
+(check "file written" (file/read target) "approved")
+(run-request "approved" (list esc))
+(check-contains "once does not persist" response "Permission denied")
+(check "cancel while parked"
+  (run-request "no" (list {:kind :ctrl :char "c"}))
+  :interrupted)
+(check-false "cancel dismisses overlay" (overlay-active?))
+(check "cancel did not run handler" (file/read target) "approved")
+(run-request "stale" (cons (lambda () (file/write target "changed")) remember))
+(check-contains "file changed during decision" response "File changed")
+(run-request "stale" (list esc))
+(check-contains "stale decision cannot grant future calls"
+  response
+  "Permission denied")
+(check "changed file preserved" (file/read target) "changed")
+(check "turn after cancel" (run-request "repeated" remember) :completed)
+(check "session choice executed" (file/read target) "repeated")
+(define prior-count prompts)
+(run-request "repeated" '())
+(check "same call reuses grant" prompts prior-count)
+(check-contains "handler ran again" response "Overwrote")
+(run-request "different" (list esc))
+(check-contains "other content must ask again" response "Permission denied")
+(new-session!)
+(set! *session-id* #f)
+(run-request "repeated" (list esc))
+(check-contains "new session clears grants" response "Permission denied")
+(run-request "repeated" remember)
+(set! *agent* (create-agent root "test" cfg))
+(run-request "repeated" (list esc))
+(check-contains "agent rebuild clears grants" response "Permission denied")
+(check "prompt binding restored" ((current-approval-prompt) {}) :deny)
+
+(set! *cols* 20)
+(set! *rows* 7)
+(push-overlay!
+  {:kind :approval
+   :turn-id "sample"
+   :choice 0
+   :scroll 0
+   :request {:tool "bash"
+    :args {:command (str "echo  hi\x1b;[2J" (string/repeat "文" 100) "end")}}})
+(define rows (map term/strip (overlay-rows)))
+(check "fits short screen" (length rows) 7)
+(check-true "fits narrow screen" (every? #(<= (string/width %) 20) rows))
+(define text (string/join (:lines (overlay)) ""))
+(check-contains "preserves repeated spaces" text "echo  hi")
+(check-not-contains "no raw escape" text "\x1b;")
+(check-contains "no truncation" text "end")
+(set! *busy* #t)
+(set! *active-turn-id* "sample")
+(handle-key {:kind :key :name :page-down})
+(check "can scroll the proposal" (:scroll (overlay)) 2)
+(close-overlay!)
+(when (file/exists? target) (file/delete target))
+(shell "rmdir" root)
+(done)
