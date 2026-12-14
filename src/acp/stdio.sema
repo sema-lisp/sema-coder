@@ -83,15 +83,29 @@
   (let* ((conn (acp/connection))
          (reader (async (acp/read-loop! conn input)))
          (writer (async (acp/write-loop! conn write-line)))
-         (status (try (acp/dispatch-loop! conn handlers) (catch e :failed))))
-    (async/cancel reader)
-    (channel/close (:in conn))
-    (acp/stop-jobs! conn)
-    (channel/close (:out conn))
-    (try (await reader) (catch e nil))
-    (await writer)
-    (when (:shutdown handlers) ((:shutdown handlers) conn))
-    (if (:write-failed (acp/state conn)) :write-error status)))
+         (status
+           (try
+             (acp/dispatch-loop! conn handlers)
+             (catch e
+               (if (= (get e :type nil) :cancelled) :cancelled :failed)))))
+    (if (= status :cancelled)
+      ;; SIGINT already put the runtime in HostStop; skip async/channel ops,
+      ;; which fail against a stopping runtime, while still running
+      ;; synchronous shutdown cleanup.
+      (begin
+        (acp/put! conn :closed #t)
+        (when (:shutdown handlers)
+          (try ((:shutdown handlers) conn) (catch e nil)))
+        :cancelled)
+      (begin
+        (async/cancel reader)
+        (channel/close (:in conn))
+        (acp/stop-jobs! conn)
+        (channel/close (:out conn))
+        (try (await reader) (catch e nil))
+        (await writer)
+        (when (:shutdown handlers) ((:shutdown handlers) conn))
+        (if (:write-failed (acp/state conn)) :write-error status)))))
 
 (defun acp/stdio! (handlers)
   (acp/serve! handlers

@@ -46,7 +46,11 @@
 
     (when (:acp cli)
       (load "src/acp/server.sema")
-      (exit (if (= (acp/main! VERSION (:model cli)) :eof) 0 1)))
+      (exit
+        (match (acp/main! VERSION (:model cli))
+          (:eof 0)
+          (:cancelled 130)
+          (_ 1))))
 
     (load "src/banner.sema")
     (load "src/tui.sema")
