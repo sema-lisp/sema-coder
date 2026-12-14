@@ -58,13 +58,14 @@
             (json/encode-pretty (:args request)))))
     (flat-map
       (lambda (chunk)
-        (let ((prefix (clip-plain chunk width)))
-          (if (= prefix chunk)
-            (list chunk)
-            (list prefix
-              (string/slice chunk
-                (string/length prefix)
-                (string/length chunk))))))
+        (let loop ((rem chunk) (acc '()))
+          (if (= rem "")
+            (reverse acc)
+            (let* ((prefix (clip-plain rem width))
+                   (step (max 1 (string/length prefix)))
+                   (head (if (= prefix "") (string/slice rem 0 1) prefix)))
+              (loop (string/slice rem step (string/length rem))
+                (cons head acc))))))
       (regex/find-all (str ".{1," width "}") (sanitize-terminal-text text)))))
 
 (defun approval/render (state layout)

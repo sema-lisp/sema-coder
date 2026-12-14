@@ -124,6 +124,11 @@
 (check-contains "preserves repeated spaces" text "echo  hi")
 (check-not-contains "no raw escape" text "\x1b;")
 (check-contains "no truncation" text "end")
+(check-true "odd width keeps wide chars within inner width"
+  (every? #(<= (string/width %) 15)
+    (approval/lines
+      {:tool "bash" :args {:command (str (string/repeat "文" 30) "end")}}
+      15)))
 (set! *busy* #t)
 (set! *active-turn-id* "sample")
 (handle-key {:kind :key :name :page-down})

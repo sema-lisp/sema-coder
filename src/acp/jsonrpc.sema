@@ -50,8 +50,10 @@
    :state (mutable-array/new 1 {:next 0 :pending {} :jobs {} :closed #f})})
 
 (defun acp/state (conn) (mutable-array/get (:state conn) 0))
+(defun acp/update-state! (conn f)
+  (mutable-array/set! (:state conn) 0 (f (acp/state conn))))
 (defun acp/put! (conn k v)
-  (mutable-array/set! (:state conn) 0 (assoc (acp/state conn) k v)))
+  (acp/update-state! conn (lambda (s) (assoc s k v))))
 
 (defun acp/send! (conn msg)
   (when (:closed (acp/state conn)) (error "Connection closed"))
@@ -89,14 +91,17 @@
    the response envelope, or raise on timeout or disconnection."
   (unless (acp/live? scope) (error "Inactive request"))
   (let* ((conn (:conn scope))
-         (state (acp/state conn))
-         (n (+ (:next state) 1))
-         (id f"p${n}")
-         (reply (channel/new 1)))
-    (acp/put! conn :next n)
-    (acp/put! conn
-      :pending
-      (assoc (:pending state) id {:owner (:id scope) :reply reply}))
+         (reply (channel/new 1))
+         (id #f))
+    (acp/update-state! conn
+      (lambda (state)
+        (let ((n (+ (:next state) 1)))
+          (set! id f"p${n}")
+          (assoc state
+            :next n
+            :pending (assoc (:pending state)
+              id
+              {:owner (:id scope) :reply reply})))))
     (try
       (begin
         (acp/send! conn {:jsonrpc "2.0" :id id :method method :params params})
@@ -174,6 +179,8 @@
       ((not (map? (get m :params {})))
         (acp/respond! conn id (acp/rpc-error -32602 "Invalid params")))
       ((>= (count jobs) 32)
+        ;; Reject before running the handler so it cannot allocate state for a
+        ;; deferred job that would not be started.
         (acp/respond! conn id (acp/rpc-error -33000 "Too many active requests")))
       (else
         (let ((body

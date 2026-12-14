@@ -38,4 +38,38 @@
   (lambda (path)
     (check-throws "invalid path escape" (lambda () (acp/decode-path path))))
   '("/%" "/%2" "/%FF" "/%G0"))
+
+;; Escaping read/search paths must not throw during tool-description formatting.
+(define escaping-desc
+  (acp/tool-description "t1"
+    {:source :builtin
+     :tool "read-file"
+     :cwd (sys/cwd)
+     :args {:path "../outside"}}))
+(check "escaping read keeps read kind" (:kind escaping-desc) "read")
+(check-false "escaping read omits locations" (contains? escaping-desc :locations))
+
+;; Pre-approval failures emit in_progress with the tool's real kind, not pending/other.
+(define fallback-conn (acp/connection))
+(define fallback-scope
+  {:conn fallback-conn :id 1 :open (mutable-array/new 1 #t)})
+(define fallback-tools
+  (acp/turn-tools fallback-scope s (mutable-array/new 1 #f)))
+((:event fallback-tools) {:event "start" :tool "edit-file"})
+((:event fallback-tools) {:event "end" :tool "edit-file" :error "File not found"})
+(define fallback-start (:update (:params (channel/recv (:out fallback-conn)))))
+(define fallback-end (:update (:params (channel/recv (:out fallback-conn)))))
+(check "fallback start uses tool kind" (:kind fallback-start) "edit")
+(check "fallback start is in_progress" (:status fallback-start) "in_progress")
+(check "fallback end is failed" (:status fallback-end) "failed")
+
+;; Provider prefix lookup derives from provider-descriptors.
+(check "claude prefix maps to anthropic"
+  (provider-for-model default-config "claude-custom")
+  "anthropic")
+(check "gpt prefix maps to openai"
+  (provider-for-model default-config "gpt-custom")
+  "openai")
+(check-false "unknown model has no provider"
+  (provider-for-model default-config "local-model"))
 (done)

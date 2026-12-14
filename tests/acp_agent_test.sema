@@ -218,7 +218,7 @@
         {:type "text" :text 4}
         {:type "resource_link" :name "bad" :uri "file:///x%ZZ"}))
     (begin-turn a "outside")
-    (next-status a "pending")
+    (next-status a "in_progress")
     (next-status a "failed")
     (check-not-contains "outside read blocked" (reply-text a) "outside marker")
 

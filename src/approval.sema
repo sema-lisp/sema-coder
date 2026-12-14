@@ -36,7 +36,7 @@
              (member (:tool request) '("edit-file" "write-file"))))
          (path (and write? (:path (:args request))))
          (before (and write? (approval/file-state cwd path)))
-         (proposal (and ctx write? ((:prepare ctx) request before)))
+         (proposal (and ctx write? (:prepare ctx) ((:prepare ctx) request before)))
          (call (if write? (assoc request :target (:target before)) request))
          (call (if proposal (assoc call :proposal proposal) call))
          (decision
@@ -49,12 +49,12 @@
          (answer (if (map? reply) (:decision reply) reply)))
     (unless (or (= decision :allow) (= answer :allow))
       (error f"Permission denied for ${(:tool request)}"))
-    (unless (if ctx ((:live? ctx)) (= cwd workspace-root))
+    (unless (if (and ctx (:live? ctx)) ((:live? ctx)) (= cwd workspace-root))
       (error "Workspace changed while waiting for approval"))
     (when (and write? (not (equal? before (approval/file-state cwd path))))
       (error "File changed while waiting for approval. Read it again."))
     (when (and (map? reply) (:remember! reply)) ((:remember! reply)))
-    (when ctx ((:approved! ctx) call))
+    (when (and ctx (:approved! ctx)) ((:approved! ctx) call))
     (if proposal (assoc ctx :proposal proposal) ctx)))
 
 ;; Reserve the global bindings that agent-local-tool saves and restores.
