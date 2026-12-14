@@ -83,6 +83,7 @@
   {:model "claude-opus-5" ;; default model; "" = auto-detect from API keys
    :effort "" ;; reasoning effort; "" = provider default (see /effort)
    :max-turns 50
+   :authorize-tool-call :allow
    :tool-preview-lines 5 ;; result lines shown under a tool call in the TUI
    :models default-models
    :mcp-servers '()
@@ -311,6 +312,9 @@
     ((not (map? cfg)) "configure! expects a config map")
     ((not (string? (get cfg :model ""))) ":model must be a string")
     ((not (string? (get cfg :effort ""))) ":effort must be a string")
+    ((let ((policy (get cfg :authorize-tool-call :allow)))
+       (not (or (member policy '(:allow :ask)) (procedure? policy))))
+      ":authorize-tool-call must be :allow, :ask or a function")
     ((let ((n (get cfg :max-turns 50))) (not (and (integer? n) (> n 0))))
       ":max-turns must be a positive integer")
     ((let ((n (get cfg :tool-preview-lines 5)))
@@ -417,6 +421,7 @@
     {:model      \"claude-opus-5\"    ; default model; \"\" = auto-detect from API keys
      :effort     \"\"                 ; none/minimal/low/medium/high/xhigh; \"\" = provider default
      :max-turns  50
+     :authorize-tool-call :allow    ; :ask prompts for changes and external calls
      :tool-preview-lines 5          ; result lines shown under each tool call
 
      ;; ── Models offered by the /model autocomplete, grouped by provider. ──

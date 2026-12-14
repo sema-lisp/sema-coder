@@ -93,17 +93,27 @@
       (string/contains? m "unauthorized")
       (string/contains? m "auth"))))
 
-(defun mcp-connect-timed (opts)
+(defun mcp-cancel-connect! (task)
+  ;; A handle may already have arrived when the caller stops waiting.
+  (async/cancel task)
+  (async (try (mcp/close (await task)) (catch late nil))))
+
+(defun mcp-connect-timed (opts . owner)
   "mcp/connect OPTS under a deadline. Returns the handle, or raises the timeout
    condition. A connect that outlives the deadline is cancelled, and a handle it
-   still returns is closed."
+   still returns is closed. An optional slot lets a session cancel the
+   handshake if the task waiting for it is itself cancelled."
   (let* ((ms (get opts :connect-timeout-ms MCP-CONNECT-TIMEOUT-MS))
+         (slot (and (not (null? owner)) (car owner)))
          (task (async (mcp/connect (dissoc opts :connect-timeout-ms)))))
+    (when slot (mutable-array/set! slot 0 task))
     (try
-      (async/timeout ms task)
+      (let ((handle (async/timeout ms task)))
+        (when slot (mutable-array/set! slot 0 #f))
+        handle)
       (catch e
-        (async/cancel task)
-        (async (try (mcp/close (await task)) (catch late nil)))
+        (when slot (mutable-array/set! slot 0 #f))
+        (mcp-cancel-connect! task)
         (if (= (get e :type :unknown) :timeout)
           (throw {:type :timeout :message f"connect timed out after ${ms} ms"})
           (throw e))))))

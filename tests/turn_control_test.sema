@@ -12,8 +12,7 @@
   (set! *active-turn-id* #f)
   (set! *active-turn-input* "")
   (set! *turn-started-at* #f)
-  (set! *turn-partial* #f)
-  (reset-round-text!)
+  (set! *turn-capture* (turn/new "test" "" '() (lambda () #t) on-tool-cb on-text-cb))
   (set! *active-tool-block-index* #f)
   (reset-type-buffer!)
   (set! *session-id* #f)
@@ -28,8 +27,8 @@
 ;; still observe the exact ordered text after one materialization pass.
 (reset-controller!)
 (add-block! {:kind :assistant :text ""})
-(on-text-cb "one")
-(on-text-cb " two")
+((:text *turn-capture*) "one")
+((:text *turn-capture*) " two")
 (check "stream deltas remain chunked before a frame" *type-buffer* "")
 (check "streamed character count does not require concatenation"
   (:streamed-chars (turn-controller-state))
@@ -37,7 +36,7 @@
 (flush-type-buffer!)
 (check "chunked stream reveals in arrival order" (:text (block-at 0)) "one two")
 (check "round history materializes in arrival order"
-  (round-text-value!)
+  ((:round-text *turn-capture*))
   "one two")
 
 (defun fake-result (messages input response)
@@ -286,12 +285,12 @@
 (check "two terminal completion events"
   (length (filter #(= (:event %) :turn-completed) (turn-events)))
   2)
-(let ((before *round-text*)
-      (before-chars *round-text-chars*))
+(let ((before ((:round-text *turn-capture*)))
+      (before-chars ((:chars *turn-capture*))))
   (late-text-callback "late delta")
-  (check "late delta cannot mutate terminal turn" *round-text* before)
+  (check "late delta cannot mutate terminal turn" ((:round-text *turn-capture*)) before)
   (check "late delta cannot change the streamed count"
-    *round-text-chars*
+    ((:chars *turn-capture*))
     before-chars))
 
 ;; The terminal event must be part of the same durable write as the messages.

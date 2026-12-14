@@ -1,0 +1,117 @@
+;; The terminal installs a prompt only while its input pump is running.
+;; Batch commands and the line REPL must never read a decision from stdin.
+(define current-approval-prompt (make-parameter (lambda (request) :deny)))
+
+(defun approval/read-only? (request)
+  (and (= (:source request) :builtin)
+    (member (:tool request)
+      '("read-file" "grep" "find-files" "list-dir" "task-list" "task-output"))))
+
+(defun approval/target (path)
+  "Resolve the existing prefix of a proposed file, including parent symlinks."
+  (cond
+    ((file/exists? path) (path/canonicalize path))
+    ((file/is-symlink? path) (error "Cannot approve a dangling symlink"))
+    (else
+      (let ((parent (path/dir path)))
+        (when (or (= parent path) (= parent ""))
+          (error "Cannot resolve the parent directory"))
+        (path/join (approval/target parent) (path/filename path))))))
+
+(defun approval/file-state (cwd path)
+  (let* ((target (approval/target (resolve-path cwd path)))
+         (info (if (file/exists? target) (file/info target) #f)))
+    (when (and info (not (:is-file info)))
+      (error "Expected a regular file"))
+    {:target target
+     :info info
+     :bytes (and info (<= (:size info) MAX-READ-BYTES) (file/read-bytes target))}))
+
+(defun approval/require! (policy request . context)
+  "Check the decision and the original target before committing a session grant."
+  (let* ((ctx (and (not (null? context)) (car context)))
+         (cwd (:cwd request))
+         (write?
+           (and (= (:source request) :builtin)
+             (member (:tool request) '("edit-file" "write-file"))))
+         (path (and write? (:path (:args request))))
+         (before (and write? (approval/file-state cwd path)))
+         (proposal (and ctx write? ((:prepare ctx) request before)))
+         (call (if write? (assoc request :target (:target before)) request))
+         (call (if proposal (assoc call :proposal proposal) call))
+         (decision
+           (if (= policy :ask)
+             (if (approval/read-only? call) :allow :ask)
+             ;; Keep diagnostics from user code out of model history.
+             (try (policy call) (catch e :deny))))
+         ;; Only the UI can defer a grant. A policy must return a keyword.
+         (reply (and (= decision :ask) ((current-approval-prompt) call)))
+         (answer (if (map? reply) (:decision reply) reply)))
+    (unless (or (= decision :allow) (= answer :allow))
+      (error f"Permission denied for ${(:tool request)}"))
+    (unless (if ctx ((:live? ctx)) (= cwd workspace-root))
+      (error "Workspace changed while waiting for approval"))
+    (when (and write? (not (equal? before (approval/file-state cwd path))))
+      (error "File changed while waiting for approval. Read it again."))
+    (when (and (map? reply) (:remember! reply)) ((:remember! reply)))
+    (when ctx ((:approved! ctx) call))
+    (if proposal (assoc ctx :proposal proposal) ctx)))
+
+;; Reserve the global bindings that agent-local-tool saves and restores.
+(define list-external-tools #f)
+(define call-external-tool #f)
+
+(defun approval/external-tools (cwd policy records . context)
+  "Only the guarded dispatcher receives the original external tool values.
+   Server and tool names stay data, even when they match a Sema binding."
+  (let ((ctx (and (not (null? context)) (car context)))
+        (catalog
+          (map
+            (lambda (r)
+              (let ((t (:definition r)))
+                {:name (tool/name t)
+                 :source (:source r)
+                 :server (:server r)
+                 :description (tool/description t)
+                 :parameters (tool/parameters t)}))
+            records)))
+    (list
+      (agent-local-tool list-external-tools
+        "List custom and MCP tools, their names, descriptions and parameters. Use call-external-tool to run one."
+        {}
+        (lambda () (json/encode catalog)))
+      (agent-local-tool call-external-tool
+        "Call a tool from list-external-tools by name with its arguments object."
+        {:name {:type :string :description "Exact tool name from list-external-tools"}
+         :arguments {:type :object :description "Named arguments for this tool"}}
+        (lambda (name arguments)
+          (let ((found (filter #(= (tool/name (:definition %)) name) records)))
+            (when (null? found) (error f"Unknown external tool: ${name}"))
+            (let ((r (car found)))
+              (approval/require! policy
+                {:tool name
+                 :args arguments
+                 :cwd cwd
+                 :source (:source r)
+                 :server (:server r)}
+                ctx)
+              (tool-finish ctx (tool/invoke (:definition r) arguments)))))))))
+
+(defun approval/tools (cwd policy records . context)
+  (let* ((ctx (and (not (null? context)) (car context)))
+         (check!
+           (lambda (name args)
+             (approval/require! policy
+               {:tool name :args args :cwd cwd :source :builtin}
+               ctx)))
+         (builtins (filter #(= (:source %) :builtin) records))
+         (external (filter #(not (= (:source %) :builtin)) records)))
+    (append
+      (map
+        (lambda (r)
+          (let ((make-tool (get *builtin-guards* (tool/name (:definition r)))))
+            (make-tool check!)))
+        builtins)
+      (if (null? external)
+        '()
+        (approval/external-tools cwd policy external ctx)))))
