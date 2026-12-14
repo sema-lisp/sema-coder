@@ -93,89 +93,78 @@
               f"Error running command: ${(tool-error-detail ctx e)}")))))))
 
 (defun acp/turn-tools (scope session process)
-  (let ((sid (:id session))
-        (cwd (:cwd session))
-        (seq 0)
-        (id #f)
-        (started #f)
-        (pending #f)
-        (diff #f)
-        (result #f)
-        (process-result #f)
-        (mcp-active #f))
+  (let ((sid (:id session)) (cwd (:cwd session)) (seq 0) (call #f))
+    (define (call-set! k v) (when call (set! call (assoc call k v))))
     (define (update status fields)
       (acp/update! scope
         sid
         (assoc fields
           :sessionUpdate "tool_call_update"
-          :toolCallId id
+          :toolCallId (:id call)
           :status status)))
-    (define (start call status)
-      (set! started #t)
-      (set! diff (:content call))
+    (define (start desc status)
+      (call-set! :started #t)
+      (call-set! :diff (:content desc))
       (acp/update! scope
         sid
-        (assoc call :sessionUpdate "tool_call" :status status)))
+        (assoc desc :sessionUpdate "tool_call" :status status)))
     (define (authorize request)
-      (let ((call (acp/tool-description id request)))
+      (let ((desc (acp/tool-description (:id call) request)))
         (if (approval/read-only? request)
           (begin
-            (start call "in_progress")
+            (start desc "in_progress")
             :allow)
           (begin
-            (set! pending #t)
-            (start call "pending")
+            (call-set! :pending #t)
+            (start desc "pending")
             (acp/request-permission! scope
               sid
-              (assoc call :status "pending")
+              (assoc desc :status "pending")
               ACP-PERMISSION-MS)))))
     (define (approved! request)
-      (when pending (update "in_progress" {}))
-      (set! mcp-active (= (:source request) :mcp)))
+      (when (:pending call) (update "in_progress" {}))
+      (call-set! :mcp? (= (:source request) :mcp)))
     (define (event! event)
       (cond
         ((= (:event event) "start") (set! seq (+ seq 1))
-          (set! id f"${sid}-${(:sequence session)}-${seq}")
-          (set! started #f)
-          (set! pending #f)
-          (set! result #f)
-          (set! process-result #f)
+          (set! call {:id f"${sid}-${(:sequence session)}-${seq}"})
           ;; The catalog is pure. Every other handler reports the actual
           ;; operation from the policy after resolving arguments and origin.
           (when (= (:tool event) "list-external-tools")
-            (start {:toolCallId id :title "List MCP tools" :kind "other"}
-              "in_progress")))
-        ((= (:event event) "end") (set! mcp-active #f)
-          (unless started
             (start
-              {:toolCallId id
+              {:toolCallId (:id call) :title "List MCP tools" :kind "other"}
+              "in_progress")))
+        ((= (:event event) "end")
+          (unless (:started call)
+            (start
+              {:toolCallId (:id call)
                :title (:tool event)
                :kind (acp/tool-kind :builtin (:tool event))}
               "in_progress"))
-          (let* ((failed
+          (let* ((proc (:process-result call))
+                 (failed
                    (or (:error event)
-                     (and process-result
-                       (or (:timed-out process-result)
-                         (not (= (:exit-code process-result) 0))))))
-                 (value (or result (get event :result "")))
+                     (and proc
+                       (or (:timed-out proc) (not (= (:exit-code proc) 0))))))
+                 (value (or (:result call) (get event :result "")))
                  (text (if (string? value) value (str value))))
             ;; A content update replaces the existing diff in the editor.
             (update (if failed "failed" "completed")
-              (if (and diff (not failed))
+              (if (and (:diff call) (not failed))
                 {:rawOutput value}
-                {:rawOutput (or process-result value)
+                {:rawOutput (or proc value)
                  :content (list
                    {:type "content"
                     :content {:type "text" :text text}})})))
-          (set! id #f))))
+          (set! call #f))))
     (let* ((ctx
              {:cwd cwd
               :live? (lambda () (acp/live? scope))
               :process process
               :prepare acp/file-proposal
               :approved! approved!
-              :result! (lambda (v) (set! result v))
-              :process-result! (lambda (v) (set! process-result v))})
+              :result! (lambda (v) (call-set! :result v))
+              :process-result! (lambda (v) (call-set! :process-result v))})
            (builtins
              (filter
                (lambda (t)
@@ -193,4 +182,4 @@
       {:definitions (cons (acp/shell-tool ctx authorize)
          (approval/tools cwd authorize records ctx))
        :event event!
-       :mcp-active? (lambda () mcp-active)})))
+       :mcp-active? (lambda () (and call (:mcp? call)))})))

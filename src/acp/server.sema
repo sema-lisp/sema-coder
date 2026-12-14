@@ -128,7 +128,7 @@
           (else
             (set! active
               {:id id
-               :process (mutable-array/new 1 #f)
+               :process (cell #f)
                :done (channel/new 1)
                :session (assoc session
                  :sequence (+ (:sequence session) 1))})

@@ -58,15 +58,16 @@
        (model "gpt-5.5" "GPT-5.5"))}))
 
 (defun provider-descriptor-by-name (name)
-  "The descriptor whose :display-name matches NAME (case-insensitive), or #f."
+  "The descriptor whose :id or :display-name matches NAME (case-insensitive), or #f."
   ;; plain filter/car, not if-let: a #f miss must read as falsy (if-let treats
   ;; #f as truthy on current sema).
-  (let ((hits
-          (filter
-            (lambda (d)
-              (= (string/lower (:display-name d))
-                (string/lower name)))
-            provider-descriptors)))
+  (let* ((needle (string/lower name))
+         (hits
+           (filter
+             (lambda (d)
+               (or (= (string/lower (:id d)) needle)
+                 (= (string/lower (:display-name d)) needle)))
+             provider-descriptors)))
     (if (null? hits) #f (car hits))))
 
 (defun provider-env-keys ()

@@ -299,15 +299,17 @@
   (set! *foreground-process-handles*
     (filter #(not (= % handle)) *foreground-process-handles*)))
 
+(defun kill-and-close-proc! (handle)
+  (try (terminate-proc! handle) (catch terminate-error nil))
+  (try (proc/close handle) (catch close-error nil)))
+
 (defun stop-active-foreground-processes! ()
   "Stop foreground bash processes after requesting cancellation of their owner."
   (let ((handles *foreground-process-handles*))
     ;; Clear first so a concurrent or repeated interrupt is idempotent.
     (set! *foreground-process-handles* '())
     (for-each
-      (lambda (handle)
-        (try (terminate-proc! handle) (catch terminate-error nil))
-        (try (proc/close handle) (catch close-error nil)))
+      kill-and-close-proc!
       handles)))
 
 ;; ── Background process registry ─────────────────────────────────────────────
@@ -613,8 +615,7 @@
                   (try
                     (drain-background-task stopping)
                     (catch e stopping))))
-            (terminate-proc! (:handle task))
-            (try (proc/close (:handle task)) (catch close-error nil))
+            (kill-and-close-proc! (:handle task))
             (let ((stopped
                     (assoc drained
                       :status :stopped
@@ -643,11 +644,8 @@
   (set! *background-task-seq* 0))
 
 (defun stop-owned-process! (slot)
-  (let ((h (mutable-array/get slot 0)))
-    (when h
-      (mutable-array/set! slot 0 #f)
-      (try (terminate-proc! h) (catch e nil))
-      (try (proc/close h) (catch e nil)))))
+  (let ((h (cell/take! slot #f)))
+    (when h (kill-and-close-proc! h))))
 
 (defun run-in-workspace-timed (command timeout-ms . context)
   "Like run-in-workspace but kills COMMAND after TIMEOUT-MS. Spawned via proc/*
@@ -660,10 +658,10 @@
          (release!
            (lambda ()
              (if slot
-               (mutable-array/set! slot 0 #f)
+               (cell/set! slot #f)
                (forget-foreground-process! h))))
          (deadline (+ (time-ms) timeout-ms)))
-    (if slot (mutable-array/set! slot 0 h) (register-foreground-process! h))
+    (if slot (cell/set! slot h) (register-foreground-process! h))
     (try
       (begin
         (when slot (proc/close-stdin h))
@@ -681,9 +679,8 @@
                   (release!)
                   (proc/close h)
                   result))
-              ((>= (time-ms) deadline) (terminate-proc! h)
-                (release!)
-                (try (proc/close h) (catch close-error nil))
+              ((>= (time-ms) deadline) (release!)
+                (kill-and-close-proc! h)
                 {:stdout out2
                  :stderr err2
                  :exit-code -1
@@ -694,8 +691,7 @@
         ;; Cancellation can skip this handler. The turn owner also stops
         ;; any remaining process after cancelling the agent.
         (release!)
-        (try (terminate-proc! h) (catch terminate-error nil))
-        (try (proc/close h) (catch close-error nil))
+        (kill-and-close-proc! h)
         (throw e)))))
 
 (defun run-foreground-command (ctx command timeout)

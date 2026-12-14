@@ -24,3 +24,14 @@
 (defun resolve-dir (root path)
   "Like resolve-path, but nil/empty (an omitted tool arg) means root itself."
   (if (or (nil? path) (= path "")) root (resolve-path root path)))
+
+;; ── Single-slot mutable cells (backed by 1-element mutable-array) ──
+
+(defun cell (v) (mutable-array/new 1 v))
+(defun cell/get (c) (mutable-array/get c 0))
+(defun cell/set! (c v) (mutable-array/set! c 0 v))
+(defun cell/update! (c f) (mutable-array/set! c 0 (f (mutable-array/get c 0))))
+(defun cell/take! (c empty)
+  (let ((v (mutable-array/get c 0)))
+    (mutable-array/set! c 0 empty)
+    v))
