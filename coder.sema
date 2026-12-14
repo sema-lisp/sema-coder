@@ -135,7 +135,7 @@
 
     ;; Not a TTY (piped/dumb terminal) → the plain line-based REPL below.
     (show-banner VERSION)
-    (show-welcome cwd cli-model)
+    (show-welcome cwd (choose-model cli-model cfg))
     (let ((na (mcp-needs-auth)))
       (unless (null? na)
         (show-info
