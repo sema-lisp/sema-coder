@@ -4,7 +4,7 @@
 
 # Sema Coder
 
-**A terminal coding agent written entirely in [Sema](https://sema-lang.com)** — a Lisp with first-class LLM primitives.
+**A terminal and ACP coding agent written entirely in [Sema](https://sema-lang.com)** — a Lisp with first-class LLM primitives.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/sema-lisp/sema-coder/ci.yml?branch=main&label=CI&logo=github)](https://github.com/sema-lisp/sema-coder/actions)
 [![License](https://img.shields.io/github/license/sema-lisp/sema-coder?color=c8a855)](LICENSE)
@@ -45,6 +45,9 @@ safety) is Rust. It depends on nothing but the `sema` binary.
 # Override the model
 ./coder.sema -- -m claude-haiku-4-5
 
+# Agent Client Protocol over stdio
+./coder.sema -- acp
+
 # Pipe context in: stdin is appended to the prompt inside a <stdin> block
 git diff | ./coder.sema -- -p "review this change"
 ```
@@ -54,8 +57,7 @@ to the system prompt (each capped at 32 KB) so project conventions apply without
 pasting them in.
 
 `./coder.sema` works because the file is `chmod +x` with a `#!/usr/bin/env sema`
-shebang. If stdin is not a TTY and `--print` is absent, Sema Coder runs a plain
-line-based REPL instead of the full-screen interface.
+shebang. With no `acp` or `--print`, non-TTY stdin selects the line REPL.
 
 | Option | Meaning |
 | --- | --- |
@@ -68,13 +70,92 @@ line-based REPL instead of the full-screen interface.
 The `--` before these options separates Sema interpreter arguments from Sema
 Coder arguments.
 
+## Use Sema Coder in an editor
+
+Run `./coder.sema -- acp` for [Agent Client Protocol v1](https://agentclientprotocol.com/protocol/v1/overview)
+over stdio. The editor starts one process and sends newline-delimited JSON-RPC.
+Use an absolute path to `coder.sema`. The project directory comes from each
+`session/new` request. Set `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` in the
+editor's environment. Omit `--model` to use Sema's automatic provider default.
+If a key is missing, initialization works and session creation reports which
+key to set before restarting.
+
+### Zed
+
+Add this entry to [Zed's external agents](https://zed.dev/docs/ai/external-agents#custom-agents).
+Replace the script path and use an absolute path to `sema` if needed. In the
+Agent panel, choose **+ → Sema Coder**.
+
+```json
+{
+  "agent_servers": {
+    "Sema Coder": {
+      "type": "custom",
+      "command": "sema",
+      "args": ["/absolute/path/to/coder.sema", "--", "acp", "--model", "claude-haiku-4-5-20251001"]
+    }
+  }
+}
+```
+
+### Emacs
+
+With [agent-shell](https://github.com/xenodium/agent-shell) installed, add
+this configuration and choose **Sema Coder** in `M-x agent-shell`.
+
+```elisp
+(with-eval-after-load 'agent-shell
+  (add-to-list
+   'agent-shell-agent-configs
+   (agent-shell-make-agent-config
+    :identifier 'sema-coder
+    :mode-line-name "Sema Coder"
+    :buffer-name "Sema Coder"
+    :shell-prompt "Sema> "
+    :shell-prompt-regexp "Sema> "
+    :client-maker
+    (lambda (buffer)
+      (agent-shell--make-acp-client
+       :context-buffer buffer
+       :command "sema"
+       :command-params '("/absolute/path/to/coder.sema" "--" "acp"
+                         "--model" "claude-haiku-4-5-20251001"))))))
+```
+
+### What runs in ACP mode
+
+- Send text and resource links. The agent streams text and tool updates.
+  File tools read saved files under the session directory. Save buffers before
+  asking for an edit. Links give no additional access. Remote links are never
+  fetched automatically.
+- Reads and searches run immediately. The editor asks before each write, edit,
+  foreground command or MCP tool call. Review the diff, command or arguments,
+  then allow or reject once. Only an explicit allow within two minutes can
+  run the operation. If the file changes during review, the proposal fails.
+  A complete diff is included when the old and new text total at most 2 MB.
+- **Use a trusted client.** Commands run with your local privileges.
+  Client-supplied stdio MCP servers start during session creation and inherit
+  the process environment. Tool approval applies to their calls. It does
+  not sandbox a server or a shell command.
+- One process supports multiple in-memory sessions and one running prompt
+  at a time. Cancel a turn to stop local work and continue in the same
+  thread. Cancellation cannot undo completed changes. Closing a session
+  releases its servers. Exiting the process discards history.
+- ACP reads project instructions and skips `init.sema`, plugins, autoloaded
+  tools, configured MCP servers, background tasks and the terminal session
+  store. The [terminal tool policy](#tool-approval) is independent. See the
+  [design and test results](docs/plans/2026-12-14-acp.md) for the supported methods.
+
 ## Architecture
 
 ```text
 sema-coder/
-├── coder.sema          Entry point — CLI parsing, boot, REPL/TUI dispatch
+├── coder.sema          Entry point — CLI parsing, boot, REPL/TUI/ACP dispatch
 ├── src/
+│   ├── acp/            Stdio, JSON-RPC, sessions, tool updates and permissions
 │   ├── agent.sema      System prompt + agent construction
+│   ├── approval.sema   Agent tool policy and guarded tool definitions
+│   ├── approval_overlay.sema  TUI permission decisions and session grants
 │   ├── banner.sema     Wordmark + welcome (on-brand gold)
 │   ├── cli.sema        Argument parsing + usage text
 │   ├── commands.sema   Slash-command registry + built-ins
@@ -92,6 +173,7 @@ sema-coder/
 │   ├── tools.sema      10 LLM-callable tools
 │   ├── transcript.sema Transcript blocks → styled lines (cached)
 │   ├── turn.sema       Interrupted-turn history repair + control markers
+│   ├── turn_runner.sema Shared streaming callbacks and history settlement
 │   ├── tui.sema        Full-screen TUI — frame-diffed, async agent turns
 │   └── util.sema       Workspace path resolution + shell quoting
 ├── test.sema           Test runner (Sema running Sema)
@@ -175,7 +257,7 @@ prompts, commands, tool arguments, tool results, and process output. Review
 their output before sharing it.
 
 `--json` is valid only with `--print`. Structured mode suppresses tool rendering
-and lifecycle hooks so user code cannot add text to stdout. A successful result
+and lifecycle hooks. Tool policies still run and must keep stdout clear. A successful result
 uses `status: "completed"` and `response`; a failed result uses
 `status: "failed"` and `error`, then exits non-zero. Startup diagnostics remain
 on stderr where applicable.
@@ -210,6 +292,7 @@ A complete `init.sema`:
     {:model      "claude-opus-5" ; default model; "" = auto-detect from API keys
      :effort     ""          ; reasoning effort (none…xhigh); "" = provider default
      :max-turns  50          ; max tool-use rounds in a single turn
+     :authorize-tool-call :allow  ; set to :ask for interactive approval
      :tool-preview-lines 5   ; result lines shown under each tool call
 
      ;; Models offered by the /model autocomplete, grouped by provider.
@@ -268,6 +351,7 @@ All recognized top-level keys are listed below. List fields also accept vectors.
 | `:model` | `"claude-opus-5"` | LLM model; `""` auto-detects from `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` |
 | `:effort` | `""` | Reasoning effort (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`); `""` = provider default |
 | `:max-turns` | `50` | Positive integer limiting agent tool-use rounds per user turn |
+| `:authorize-tool-call` | `:allow` | Allow agent tools by default, prompt with `:ask`, or supply a policy function |
 | `:tool-preview-lines` | `5` | Positive integer limiting result lines shown under each settled tool call in the TUI |
 | `:models` | Anthropic and OpenAI catalog | `(provider …)` groups of `(model …)` records used by completion, API-key hints, and provider routing |
 | `:mcp-servers` | Autostarted local Sema MCP server | List of `(mcp-server …)` records; `coder-config` itself falls back to an empty list when no generated file is used |
@@ -279,6 +363,51 @@ Model precedence is: the process `--model` or current `/model` override, then
 `:model`, then provider auto-detection when the value is empty. Effort
 precedence is: current `/effort` override, the selected model record's optional
 `:effort`, then top-level `:effort`, then the provider default.
+
+### Tool approval
+
+Terminal mode allows tool calls by default.
+Set `:authorize-tool-call :ask` in the `coder-config` map in `init.sema`.
+The TUI asks before `write-file`, `edit-file`, `bash` (including background
+commands), `task-stop`, and every custom or MCP invocation. Workspace reads,
+searches, `task-list` and `task-output` run without a prompt.
+
+Use ↑/↓ or Page Up/Page Down to review the arguments. Use ←/→ to select
+**Deny** (the default), **Allow once**, or **Same call this session**, then
+press Enter. Esc denies the call. Ctrl-C cancels the whole turn. A session
+grant matches the tool, source, server, workspace, resolved write target and
+arguments. Starting or restoring a session or rebuilding the agent clears
+grants. Sema Coder never saves them to disk.
+
+The line REPL and `--print` (including `--json`) deny calls that require a
+prompt. Denial returns a tool error to the model, which can continue the turn.
+A broken startup config disables agent tools until a valid reload. Failed
+reloads keep the last valid policy.
+
+For a custom policy, set the key to a function. This example allows built-in
+file reads, blocks shell commands and asks about everything else.
+
+```scheme
+:authorize-tool-call
+(lambda (req)
+  (cond
+    ((and (= (:source req) :builtin) (= (:tool req) "read-file")) :allow)
+    ((= (:tool req) "bash") :deny)
+    (else :ask)))
+```
+
+The request has `:tool`, `:args`, `:cwd` and `:source` (`:builtin`, `:custom`
+or `:mcp`). MCP requests include `:server`. File writes and edits include
+`:target`. Only `:allow` permits execution. A policy error or unknown return
+value denies the call. With approval enabled the model discovers external
+tools through `list-external-tools` and runs them through `call-external-tool`.
+The policy receives the actual external tool name and arguments.
+
+Approval covers agent tool calls. Config, plugins, hooks, slash commands and
+MCP server startup run separately. Approved commands run with your privileges.
+Sema Coder rechecks the target and file metadata after a decision and compares
+the bytes of existing files up to 2,000,000 bytes. This check is separate from
+the write and cannot prevent concurrent changes during the write.
 
 ### MCP servers
 
@@ -542,6 +671,12 @@ partial-history, and event-order races need no network or terminal. Design
 notes are in `docs/` (dated planning documents are archived under `docs/plans/`;
 `docs/language-friction.md` tracks upstream sema issues this app found, with
 their fix status).
+
+Run `sema test.sema -- acp` to exercise ACP with a local model fixture.
+For a paid check with Haiku, set `ANTHROPIC_API_KEY` and run
+`SEMA_CODER_LIVE=1 sema tests/acp_live_smoke.sema`. It creates a temporary
+workspace, rejects the first edit and approves only the expected diff on
+the second turn.
 
 Live provider interruption checks are opt-in and are not discovered by the
 default runner:

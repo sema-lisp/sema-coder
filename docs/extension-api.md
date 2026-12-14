@@ -80,6 +80,14 @@ plugin's `register-tool!` lives in the resettable layer and is dropped on the
 next config reload. The handler returns the string the agent sees. Paths should
 go through `resolve-path` / `run-in-workspace`.
 
+With [tool approval](../README.md#tool-approval) enabled, Sema Coder lists
+registered tools in `list-external-tools`. The model sends the selected name and
+argument map to `call-external-tool`. The policy sees the selected tool and its
+supplied arguments before `tool/invoke` validates them and fills defaults.
+Built-in requests already contain defaults. The `:pre-tool-call` hook observes
+the model-facing call and cannot veto execution. Code in the plugin itself,
+including direct calls to `tool/invoke`, runs with the user's privileges.
+
 ## Overlays (modals) `[TUI]`
 
 Register a modal as a descriptor, then open it by kind. See the overlay design

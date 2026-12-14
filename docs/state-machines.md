@@ -22,13 +22,15 @@ execution. No live provider is needed by the regressions.
 ## 1. Process and front-end lifecycle
 
 Owners: `coder.sema`, `tui-run`, `run-turn`, `run-turn-streaming`.
-States: boot, configured, one-shot prose/JSON, REPL idle/running, TUI
+States: boot, ACP, configured, one-shot prose/JSON, REPL idle/running, TUI
 idle/running, shutting down, exited(success/failure).
 
 | From | Event / guard | To / action |
 | --- | --- | --- |
 | Boot | help/version | Successful exit before provider setup |
-| Boot | invalid CLI or absent key | Failure exit; JSON mode emits a structured failure |
+| Boot | `acp` | Select the provider once and start the stdio dispatcher before terminal configuration |
+| Boot | invalid CLI or absent key in terminal mode | Failure exit; JSON mode emits a structured failure |
+| Boot | invalid startup config | Report the error and deny agent tools until a successful reload |
 | Boot | config/plugins/MCP/provider ready | Construct agent; choose front end |
 | Configured | print prompt | Run one turn; emit response/result; exit |
 | Configured | TTY / non-TTY | TUI / line REPL |
@@ -46,8 +48,9 @@ successful history; they do not currently recover partial tool rounds.
 
 ## 2. Turn controller and streaming
 
-Owner: `src/tui.sema` (`run-one-agent-turn!`, `run-agent-turn!`,
-`request-interrupt-for!`, `pump-input!`); history repair: `src/turn.sema`.
+`src/tui.sema` owns `run-one-agent-turn!`, `run-agent-turn!`,
+`request-interrupt-for!` and `pump-input!`. The TUI and ACP share the callback
+state and settlement in `src/turn_runner.sema` and history repair in `src/turn.sema`.
 States: idle; model streaming; tool executing; cancellation requested;
 provider settled but reveal buffer draining; completed/interrupted/failed
 terminal settlement; idle again. Terminal events are records, not durable
@@ -59,6 +62,10 @@ it does not expose every substate separately.
 | Idle | direct/queued/steer input | Allocate turn ID; capture prior messages; busy; start runner and sibling pump |
 | Model | text delta for active ID | Queue chunks for reveal and interrupted-history capture |
 | Model | tool start | Flush reveal; reset round text; indexed running tool block |
+| Tool | approval required | The TUI opens an approval overlay for the active turn. The REPL and one-shot modes deny the call. |
+| Waiting for approval | allow once or same call this session | Recheck turn, workspace and any write target before running the handler |
+| Waiting for approval | deny or Esc | Skip the handler and return a failed tool result with the provider call ID |
+| Waiting for approval | interrupt | Cancel the runner and close the reply channel before process cleanup |
 | Tool | tool end | Set indexed block done/failed; clear tool index; new assistant target |
 | Running | interrupt matching active ID | Record one cancel request; cancel task before awaiting foreground cleanup |
 | Cancelling | repeated matching interrupt | Idempotent; steer may upgrade stop |
@@ -77,6 +84,10 @@ tool automatically. Successful continuation keeps app-owned metadata on the
 prior prefix (`continued-turn-messages`). Retry is a new turn, not reuse of an
 old ID. `turn_control_test`, `turn_test`, and `e2e_test` cover stale callbacks,
 repeated interrupts, failures, partial history and event order.
+
+`approval_test` and `approval_overlay_test` exercise decisions in blocking
+and streaming runs. Only the TUI keeps grants. Starting or restoring a
+session or rebuilding the agent invalidates them.
 
 ## 3. Input queue
 
@@ -282,9 +293,34 @@ rendered positions, not provider offsets; dirty range starts at earliest edited
 block; width/preview changes invalidate cache. Tests: `terminal_input_test`,
 `input_test`, `selection_test`, `frame_test`, `transcript_test`, `markdown_test`.
 
+## 10. ACP connections and sessions
+
+[The server](../src/acp/server.sema) keeps one provider per connection.
+Only the dispatcher publishes a session or replaces its history. The reader
+and writer each have a bounded channel. An observer waits for each deferred
+job so the dispatcher can process replies while the job is waiting.
+
+| From | Event | Action |
+| --- | --- | --- |
+| Connected | `initialize` | Negotiate v1 and record client capabilities. Reject other requests before initialization. |
+| Initialized | `session/new` | Check directory, stdio declarations and provider. Open MCP servers in a worker. Publish only after all succeed. |
+| Idle | `session/prompt` | Validate every block. Capture the session root, prior messages and tool definitions. Reserve the connection's single prompt slot. |
+| Running | Another prompt | Return `-33001` without changing the active turn. Other sessions can still open or close. |
+| Running | Guarded operation | Send a pending tool call and a permission request. Match the reply to its outgoing request ID. |
+| Waiting | Selected allow once | Check the live turn and original file snapshot. Start the approved operation and report its result. |
+| Waiting | Other answer or timeout | Return a tool error to the model. Leave the operation unexecuted. |
+| Running or waiting | Matching `session/cancel` | Cancel the worker before retiring its waiters. Drop late replies. |
+| Settling | Worker terminates | Stop any owned command. Disconnect interrupted MCP calls. Settle history before releasing the prompt slot and replying once. |
+| Open | `session/close` | Cancel an active turn and wait for its reply. Disconnect servers, remove the session and acknowledge. Repeat close is harmless. |
+| Any | EOF or transport failure | Cancel outstanding work and release processes and handles, including partially opened sessions. |
+
+[Protocol tests](../tests/acp_rpc_test.sema) exercise deadlines and framing.
+[Agent tests](../tests/acp_agent_test.sema) use two directories, a local
+provider, real child processes and stdio MCP servers. Run `sema test.sema -- acp`.
+
 ## Verification and limits
 
-Final local verification on Sema 1.37.0: `./test.sema` passes **42 files / 989
+Original audit verification on Sema 1.37.0: `./test.sema` passes **42 files / 989
 checks** after all fixes. `git diff --check` passes. Six related issue groups
 (#6–#11) are fixed and closed; each fix and this document were committed and
 pushed as work progressed. The implementation diff was reviewed for ownership,
