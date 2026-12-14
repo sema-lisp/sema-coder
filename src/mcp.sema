@@ -7,6 +7,8 @@
 
 (load "config.sema")
 
+(load "util.sema")
+
 (define *mcp* (mutable-array/new 8))
 (define *mcp-attempt-seq* 0) ;; never reset: old completions cannot match new records
 
@@ -106,13 +108,13 @@
   (let* ((ms (get opts :connect-timeout-ms MCP-CONNECT-TIMEOUT-MS))
          (slot (and (not (null? owner)) (car owner)))
          (task (async (mcp/connect (dissoc opts :connect-timeout-ms)))))
-    (when slot (mutable-array/set! slot 0 task))
+    (when slot (cell/set! slot task))
     (try
       (let ((handle (async/timeout ms task)))
-        (when slot (mutable-array/set! slot 0 #f))
+        (when slot (cell/set! slot #f))
         handle)
       (catch e
-        (when slot (mutable-array/set! slot 0 #f))
+        (when slot (cell/set! slot #f))
         (mcp-cancel-connect! task)
         (if (= (get e :type :unknown) :timeout)
           (throw {:type :timeout :message f"connect timed out after ${ms} ms"})
@@ -132,8 +134,12 @@
         (mcp-close-record! rec)
         (set! *mcp-attempt-seq* (+ *mcp-attempt-seq* 1))
         (mcp-set! name
-          #(assoc % :status :connecting :handle #f :tools '() :error #f
-             :attempt-id *mcp-attempt-seq*))
+          #(assoc %
+            :status :connecting
+            :handle #f
+            :tools '()
+            :error #f
+            :attempt-id *mcp-attempt-seq*))
         (let* ((attempt-id *mcp-attempt-seq*)
                (h #f)
                (result
@@ -152,29 +158,39 @@
                 (try (mcp/close (:ok result)) (catch close-error nil)))
               :superseded)
             ((get result :ok #f)
-            (begin
-              (mcp-set! name
-                #(assoc %
-                  :status :connected
-                  :handle (:ok result)
-                  :tools (:tools result)
-                  :attempt-id #f
-                  :error #f))
-              :connected))
-            (else (let* ((errmsg (str (:err result)))
-                   (status (if (auth-error? errmsg) :needs-auth :error)))
-              (mcp-set! name
-                #(assoc % :status status :handle #f :tools '() :error errmsg
-                   :attempt-id #f))
-              status))))))))
+              (begin
+                (mcp-set! name
+                  #(assoc %
+                    :status :connected
+                    :handle (:ok result)
+                    :tools (:tools result)
+                    :attempt-id #f
+                    :error #f))
+                :connected))
+            (else
+              (let* ((errmsg (str (:err result)))
+                     (status (if (auth-error? errmsg) :needs-auth :error)))
+                (mcp-set! name
+                  #(assoc %
+                    :status status
+                    :handle #f
+                    :tools '()
+                    :error errmsg
+                    :attempt-id #f))
+                status))))))))
 
 (defun mcp-disconnect! (name)
   "Close the server NAME's connection and clear its tools."
   (let ((rec (mcp-get name)))
     (when (and rec (:handle rec))
       (try (mcp/close (:handle rec)) (catch e nil))))
-  (mcp-set! name #(assoc % :status :idle :handle #f :tools '() :error #f
-                    :attempt-id #f)))
+  (mcp-set! name
+    #(assoc %
+      :status :idle
+      :handle #f
+      :tools '()
+      :error #f
+      :attempt-id #f)))
 
 (defun all-mcp-tools ()
   "Every tool from currently-connected servers, flattened."

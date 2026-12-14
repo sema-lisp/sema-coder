@@ -1,6 +1,7 @@
 ;; ACP v1 carries one JSON-RPC 2.0 object per frame. Only the dispatcher
 ;; accepts new work and settles incoming requests. A worker can send updates
 ;; and wait for a peer request without blocking the next incoming frame.
+(load "../util.sema")
 
 (defun acp/rpc-error (code message . data)
   (let ((e {:code code :message message}))
@@ -47,11 +48,10 @@
   ;; with the same ID as an outstanding request from the agent.
   {:in (channel/new 16)
    :out (channel/new 16)
-   :state (mutable-array/new 1 {:next 0 :pending {} :jobs {} :closed #f})})
+   :state (cell {:next 0 :pending {} :jobs {} :closed #f})})
 
-(defun acp/state (conn) (mutable-array/get (:state conn) 0))
-(defun acp/update-state! (conn f)
-  (mutable-array/set! (:state conn) 0 (f (acp/state conn))))
+(defun acp/state (conn) (cell/get (:state conn)))
+(defun acp/update-state! (conn f) (cell/update! (:state conn) f))
 (defun acp/put! (conn k v)
   (acp/update-state! conn (lambda (s) (assoc s k v))))
 
@@ -79,11 +79,11 @@
 (defun acp/live? (scope)
   ;; A fresh flag per request keeps stale callbacks inactive even if the
   ;; client later reuses the same ID.
-  (and (mutable-array/get (:open scope) 0)
+  (and (cell/get (:open scope))
     (not (:closed (acp/state (:conn scope))))))
 
 (defun acp/retire! (scope)
-  (mutable-array/set! (:open scope) 0 #f)
+  (cell/set! (:open scope) #f)
   (acp/forget-owner! (:conn scope) (:id scope)))
 
 (defun acp/call! (scope method params timeout-ms)
@@ -99,9 +99,9 @@
           (set! id f"p${n}")
           (assoc state
             :next n
-            :pending (assoc (:pending state)
-              id
-              {:owner (:id scope) :reply reply})))))
+            :pending
+              (assoc (:pending state)
+                id {:owner (:id scope) :reply reply})))))
     (try
       (begin
         (acp/send! conn {:jsonrpc "2.0" :id id :method method :params params})
@@ -137,7 +137,7 @@
   {:run run :finish finish})
 
 (defun acp/start! (conn id deferred)
-  (let* ((scope {:conn conn :id id :open (mutable-array/new 1 #t)})
+  (let* ((scope {:conn conn :id id :open (cell #t)})
          (task (async ((:run deferred) scope)))
          (observer
            (async
