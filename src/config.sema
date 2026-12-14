@@ -42,6 +42,7 @@
     {:id "anthropic"
      :display-name "Anthropic"
      :env-key "ANTHROPIC_API_KEY"
+     :model-prefixes '("claude-")
      :models (list (model "claude-opus-5" "Claude Opus 5")
        (model "claude-fable-5" "Claude Fable 5")
        (model "claude-opus-4-8" "Claude Opus 4.8")
@@ -50,6 +51,7 @@
     {:id "openai"
      :display-name "OpenAI"
      :env-key "OPENAI_API_KEY"
+     :model-prefixes '("gpt-")
      :models (list (model "gpt-5.6-sol" "GPT-5.6 Sol")
        (model "gpt-5.6-terra" "GPT-5.6 Terra")
        (model "gpt-5.6-luna" "GPT-5.6 Luna")
@@ -119,6 +121,20 @@
    anthropic, openai, …) — or #f when MODEL-ID isn't in the config."
   (let ((e (model-entry cfg model-id)))
     (if e (string/lower (:provider e)) #f)))
+
+(defun provider-for-model (cfg model-id)
+  "Resolve MODEL-ID to a provider id using CFG's :models first, then
+   provider-descriptors :model-prefixes, or #f when unknown."
+  (or (model-provider-name cfg model-id)
+    (let ((hits
+            (filter
+              (lambda (d)
+                (not
+                  (null?
+                    (filter (lambda (p) (string/starts-with? model-id p))
+                      (get d :model-prefixes '())))))
+              provider-descriptors)))
+      (if (null? hits) #f (:id (car hits))))))
 
 (defun mcp-server (name opts)
   "A server record. OPTS is the mcp/connect map plus the app key :autostart."

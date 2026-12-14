@@ -4,12 +4,7 @@
 
 (defun acp/provider-error (model)
   ;; The runtime always registers Ollama, even without a configured provider.
-  (let* ((provider
-           (or (model-provider-name default-config model)
-             (cond
-               ((string/starts-with? model "claude-") "anthropic")
-               ((string/starts-with? model "gpt-") "openai")
-               (else #f))))
+  (let* ((provider (provider-for-model default-config model))
          (key
            (if provider
              (:env-key (provider-descriptor-by-name provider))
@@ -136,8 +131,7 @@
                :process (mutable-array/new 1 #f)
                :done (channel/new 1)
                :session (assoc session
-                 :sequence (+ (:sequence session) 1)
-                 :prompts (cons blocks (get session :prompts '())))})
+                 :sequence (+ (:sequence session) 1))})
             (acp/prompt-job active
               input
               model

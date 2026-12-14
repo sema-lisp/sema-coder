@@ -15,26 +15,31 @@
       (:tools server))
     '()))
 
-(defun agent-tool-records ()
-  "Keep the first definition and its actual origin together through deduplication."
-  (let loop ((rem
-               (append
-                 (map (lambda (t) {:definition t :source :builtin})
-                   *builtin-tools*)
-                 (map (lambda (t) {:definition t :source :custom :server nil})
-                   *autoloaded-tools*)
-                 (flat-map mcp-tool-records (mcp-records))))
-             (seen '())
+(defun dedupe-tool-records (records . initial-seen)
+  "Keep the first record for each tool name. Returns {:kept ... :dropped ...}."
+  (let loop ((rem records)
+             (seen (if (null? initial-seen) '() (car initial-seen)))
              (kept '())
              (dropped '()))
     (if (null? rem)
-      (begin
-        (set! *tool-name-collisions* (reverse dropped))
-        (reverse kept))
+      {:kept (reverse kept) :dropped (reverse dropped)}
       (let ((n (tool/name (:definition (car rem)))))
         (if (member n seen)
           (loop (cdr rem) seen kept (cons n dropped))
           (loop (cdr rem) (cons n seen) (cons (car rem) kept) dropped))))))
+
+(defun agent-tool-records ()
+  "Keep the first definition and its actual origin together through deduplication."
+  (let ((res
+          (dedupe-tool-records
+            (append
+              (map (lambda (t) {:definition t :source :builtin})
+                *builtin-tools*)
+              (map (lambda (t) {:definition t :source :custom :server nil})
+                *autoloaded-tools*)
+              (flat-map mcp-tool-records (mcp-records))))))
+    (set! *tool-name-collisions* (:dropped res))
+    (:kept res)))
 
 (defun agent-tools () (map :definition (agent-tool-records)))
 

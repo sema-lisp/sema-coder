@@ -94,20 +94,14 @@
       (catch e (acp/disconnect! session) (error "MCP connection failed")))))
 
 (defun acp/mcp-records (session)
-  (let ((seen (tool-names)))
-    (filter
-      (lambda (r)
-        (let ((name (tool/name (:definition r))))
-          (if (member name seen)
-            #f
-            (begin
-              (set! seen (cons name seen))
-              #t))))
+  (:kept
+    (dedupe-tool-records
       (flat-map
         (lambda (r)
           (mcp-tool-records
             (assoc r :status :connected :tools (mcp/tools->sema (:handle r)))))
-        (acp/servers session)))))
+        (acp/servers session))
+      (tool-names))))
 
 (defun acp/decode-path (path)
   ;; URI escapes encode UTF-8 bytes. A literal plus in a path stays a plus.

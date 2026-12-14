@@ -30,22 +30,24 @@
            ACP-DIFF-BYTES)
          {:type "diff" :path (:target before) :oldText old :newText new})})))
 
+(defun acp/tool-kind (source name)
+  (cond
+    ((= source :mcp) "other")
+    ((member name '("edit-file" "write-file")) "edit")
+    ((member name '("read-file" "list-dir")) "read")
+    ((member name '("grep" "find-files")) "search")
+    ((= name "bash") "execute")
+    (else "other")))
+
 (defun acp/tool-description (id request)
   (let* ((name (:tool request))
          (args (:args request))
-         (kind
-           (cond
-             ((= (:source request) :mcp) "other")
-             ((member name '("edit-file" "write-file")) "edit")
-             ((member name '("read-file" "list-dir")) "read")
-             ((member name '("grep" "find-files")) "search")
-             ((= name "bash") "execute")
-             (else "other")))
+         (kind (acp/tool-kind (:source request) name))
          (path
            (cond
              ((= kind "edit") (:target request))
              ((member kind '("read" "search"))
-               (resolve-dir (:cwd request) (:path args)))
+               (try (resolve-dir (:cwd request) (:path args)) (catch e #f)))
              (else #f)))
          (title
            (cond
@@ -83,7 +85,12 @@
          :cwd (:cwd ctx)
          :args {:command command :timeout timeout}}
         ctx)
-      (tool-finish ctx (run-foreground-command ctx command timeout)))))
+      (tool-finish ctx
+        (try
+          (run-foreground-command ctx command timeout)
+          (catch e
+            (tool-failure ctx
+              f"Error running command: ${(tool-error-detail ctx e)}")))))))
 
 (defun acp/turn-tools (scope session process)
   (let ((sid (:id session))
@@ -140,8 +147,11 @@
               "in_progress")))
         ((= (:event event) "end") (set! mcp-active #f)
           (unless started
-            (start {:toolCallId id :title (:tool event) :kind "other"}
-              "pending"))
+            (start
+              {:toolCallId id
+               :title (:tool event)
+               :kind (acp/tool-kind :builtin (:tool event))}
+              "in_progress"))
           (let* ((failed
                    (or (:error event)
                      (and process-result
