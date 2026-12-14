@@ -658,12 +658,13 @@
          (anchored? (or (number? *scroll-anchor*) (> *scroll* 0)))
          ;; A fixed bottom offset drifts as streaming adds lines. Keep the
          ;; first visible line instead, until scrolling explicitly reaches 0.
-         (start (if anchored?
-                  (min maxscroll
-                    (if (number? *scroll-anchor*)
-                      *scroll-anchor*
-                      (max 0 (- maxscroll *scroll*))))
-                  maxscroll))
+         (start
+           (if anchored?
+             (min maxscroll
+               (if (number? *scroll-anchor*)
+                 *scroll-anchor*
+                 (max 0 (- maxscroll *scroll*))))
+             maxscroll))
          (end (min n (+ start h)))
          (window (if (> n 0) (take (- end start) (drop start lines)) '()))
          (pad (- h (length window))))
@@ -952,8 +953,12 @@
     (set! *active-turn-input* text)
     (set! *turn-started-at* ((current-ui-clock)))
     (set! *turn-capture*
-      (turn/new turn-id text prior (lambda () (= *active-turn-id* turn-id))
-        on-tool-cb on-text-cb))
+      (turn/new turn-id
+        text
+        prior
+        (lambda () (= *active-turn-id* turn-id))
+        on-tool-cb
+        on-text-cb))
     (set! *active-tool-block-index* #f)
     (reset-type-buffer!)
     (record-turn-event! :turn-started
@@ -964,7 +969,9 @@
     (add-block! {:kind :assistant :text ""})
     ((current-turn-render))
     (let* ((capture *turn-capture*)
-           (turn (async ((:run capture) (current-turn-runner) *agent* (effective-effort))))
+           (turn
+             (async
+               ((:run capture) (current-turn-runner) *agent* (effective-effort))))
            (pump (async ((current-turn-pump) turn))))
       (set! *turn* turn)
       (let ((outcome
@@ -973,7 +980,8 @@
         (dismiss-approval! turn-id)
         (await pump) ;; drain the remaining buffer at the typewriter pace
         (flush-type-buffer!)
-        (let ((settled ((:settle capture) (assoc outcome :cancelled *interrupt*))))
+        (let ((settled
+                ((:settle capture) (assoc outcome :cancelled *interrupt*))))
           (set! *messages* (:messages settled))
           (set! *turn* #f)
           (set! *busy* #f)
@@ -1219,8 +1227,9 @@
    :config *config*})
 
 (defun apply-tui-state! (st)
-  (let ((cleared? (or (get st :new-session #f)
-                      (and (> (length *messages*) 0) (null? (:messages st))))))
+  (let ((cleared?
+          (or (get st :new-session #f)
+            (and (> (length *messages*) 0) (null? (:messages st))))))
     (set! *messages* (:messages st))
     (set! *model* (:model st))
     (set! *effort* (get st :effort ""))
@@ -1371,8 +1380,7 @@
           (unless (command-keeps-input? (:name (parse-command chosen)))
             (prompt-clear!))
           (run-command! chosen)))
-      (else
-        (prompt-clear!)
+      (else (prompt-clear!)
         (run-agent-turn! text)))))
 
 (defun on-steer-enter ()
@@ -1598,8 +1606,9 @@
       (:release
         (when *selection-drag*
           (let ((drag *selection-drag*)
-                (p (when (= (:version *selection-drag*) (transcript-version))
-                     (resolve-transcript-position (:x k) (:y k)))))
+                (p
+                  (when (= (:version *selection-drag*) (transcript-version))
+                    (resolve-transcript-position (:x k) (:y k)))))
             (set! *selection-drag* #f)
             (if (:dragged drag)
               (begin

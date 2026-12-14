@@ -22,12 +22,15 @@
 (set! *scroll* 0)
 (define copies 0)
 (parameterize ((current-clipboard-copy
-                 (lambda (text) (set! copies (+ copies 1)) #t)))
+                 (lambda (text)
+                   (set! copies (+ copies 1))
+                   #t)))
   (clear-transcript!)
   (add-block! {:kind :info :text "alpha\nbeta\ngamma"})
   (handle-mouse {:kind :mouse :action :press :button 0 :x 2 :y 2})
   (handle-mouse {:kind :mouse :action :move :button 0 :x 6 :y 2})
-  (check-true "test has a live drag" (and *selection-drag* (:dragged *selection-drag*)))
+  (check-true "test has a live drag"
+    (and *selection-drag* (:dragged *selection-drag*)))
   ;; A streaming delta or background-task notice can cause this mutation.
   (add-block! {:kind :info :text "new lifecycle notice"})
   (handle-mouse {:kind :mouse :action :release :button 0 :x 6 :y 2})
@@ -40,14 +43,22 @@
 (set! *tool-expanded* #f)
 (set! copies 0)
 (parameterize ((current-clipboard-copy
-                 (lambda (text) (set! copies (+ copies 1)) #t)))
+                 (lambda (text)
+                   (set! copies (+ copies 1))
+                   #t)))
   (clear-transcript!)
-  (add-block! {:kind :tool :tool "bash" :arg "example" :state :done :ms 0
-               :result "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight"})
+  (add-block!
+    {:kind :tool
+     :tool "bash"
+     :arg "example"
+     :state :done
+     :ms 0
+     :result "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight"})
   (handle-mouse {:kind :mouse :action :press :button 0 :x 2 :y 2})
   (handle-mouse {:kind :mouse :action :move :button 0 :x 6 :y 2})
   (toggle-tool-expand!)
-  (check-false "tool expansion invalidates active selection" (current-selection))
+  (check-false "tool expansion invalidates active selection"
+    (current-selection))
   (handle-mouse {:kind :mouse :action :release :button 0 :x 6 :y 2})
   (check "tool expansion prevents stale release copy" copies 0))
 

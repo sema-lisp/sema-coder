@@ -34,7 +34,8 @@
 (await first)
 (check "disconnect wins over a late connect" (:status (mcp-get "race")) :idle)
 (check "disconnect leaves no published handle" (:handle (mcp-get "race")) #f)
-(check-true "superseded connect closes its acquired handle" (closed-handle? (car handles)))
+(check-true "superseded connect closes its acquired handle"
+  (closed-handle? (car handles)))
 
 (prepare-race!)
 (define removed (async (mcp-connect! "race")))
@@ -43,7 +44,8 @@
 (channel/send release #t)
 (await removed)
 (check "removed record stays removed" (mcp-get "race") #f)
-(check-true "removed record's late handle is closed" (closed-handle? (car handles)))
+(check-true "removed record's late handle is closed"
+  (closed-handle? (car handles)))
 
 (prepare-race!)
 (define changed (async (mcp-connect! "race")))
@@ -53,12 +55,15 @@
 (await changed)
 (check "changed endpoint stays idle" (:status (mcp-get "race")) :idle)
 (check "changed endpoint has no old tools" (:tools (mcp-get "race")) '())
-(check-true "changed endpoint closes late old handle" (closed-handle? (car handles)))
+(check-true "changed endpoint closes late old handle"
+  (closed-handle? (car handles)))
 
 (prepare-race!)
 (define retry-old (async (mcp-connect! "race")))
 (channel/recv ready)
-(check "duplicate connect shares the pending attempt" (mcp-connect! "race") :connecting)
+(check "duplicate connect shares the pending attempt"
+  (mcp-connect! "race")
+  :connecting)
 (check "duplicate connect acquires no second handle" (length handles) 1)
 (mcp-disconnect! "race")
 (set! mcp-connect-timed native-connect)
@@ -66,8 +71,11 @@
 (define retry-handle (:handle (mcp-get "race")))
 (channel/send release #t)
 (check "old attempt reports superseded" (await retry-old) :superseded)
-(check "late completion preserves retry handle" (:handle (mcp-get "race")) retry-handle)
-(check-true "old attempt handle closes after retry" (closed-handle? (car handles)))
+(check "late completion preserves retry handle"
+  (:handle (mcp-get "race"))
+  retry-handle)
+(check-true "old attempt handle closes after retry"
+  (closed-handle? (car handles)))
 (check-false "retry handle remains usable" (closed-handle? retry-handle))
 
 ;; A late failure must not overwrite a successful retry either.
@@ -87,8 +95,12 @@
 (define successful-retry (:handle (mcp-get "race")))
 (channel/send release #t)
 (check "late failure reports superseded" (await failed-old) :superseded)
-(check "late failure cannot fail a connected retry" (:status (mcp-get "race")) :connected)
-(check "late failure preserves retry handle" (:handle (mcp-get "race")) successful-retry)
+(check "late failure cannot fail a connected retry"
+  (:status (mcp-get "race"))
+  :connected)
+(check "late failure preserves retry handle"
+  (:handle (mcp-get "race"))
+  successful-retry)
 
 (set! mcp-connect-timed native-connect)
 (mcp-reset!)

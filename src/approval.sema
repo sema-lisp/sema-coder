@@ -36,7 +36,8 @@
              (member (:tool request) '("edit-file" "write-file"))))
          (path (and write? (:path (:args request))))
          (before (and write? (approval/file-state cwd path)))
-         (proposal (and ctx write? (:prepare ctx) ((:prepare ctx) request before)))
+         (proposal
+           (and ctx write? (:prepare ctx) ((:prepare ctx) request before)))
          (call (if write? (assoc request :target (:target before)) request))
          (call (if proposal (assoc call :proposal proposal) call))
          (decision
