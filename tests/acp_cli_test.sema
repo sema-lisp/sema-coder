@@ -42,7 +42,8 @@
   (let ((pid-file (path/join home "acp.pid")))
     (set! child
       (proc/spawn
-        (append (list "sh" "-c" "echo $$ > \"$1\"; shift; exec \"$@\"" "_" pid-file)
+        (append
+          (list "sh" "-c" "echo $$ > \"$1\"; shift; exec \"$@\"" "_" pid-file)
           command)))
     (set! buffer "")
     (check "initialize before SIGINT"

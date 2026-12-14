@@ -20,25 +20,31 @@
     (when (= registrations 2) (set! second-started #t))
     (native-register handle)))
 
-(parameterize
-  ((current-turn-render (lambda () nil))
-   (current-turn-runner
-     (lambda (agent input messages on-tool on-text on-partial effort)
-       (run-in-workspace-timed "sleep 0.02" 1000)
-       (run-in-workspace-timed f"echo unexpected > ${(shell/quote marker)}; sleep 5" 6000)
-       {:messages messages :response ""}))
-   (current-turn-pump
-     (lambda (turn)
-       (let wait ()
-         (when (null? *foreground-process-handles*)
-           (async/sleep 1)
-           (wait)))
-       (request-interrupt!))))
+(parameterize ((current-turn-render (lambda () nil))
+               (current-turn-runner
+                 (lambda
+                   (agent input messages on-tool on-text on-partial effort)
+                   (run-in-workspace-timed "sleep 0.02" 1000)
+                   (run-in-workspace-timed
+                     f"echo unexpected > ${(shell/quote marker)}; sleep 5"
+                     6000)
+                   {:messages messages :response ""}))
+               (current-turn-pump
+                 (lambda (turn)
+                   (let wait ()
+                     (when (null? *foreground-process-handles*)
+                       (async/sleep 1)
+                       (wait)))
+                   (request-interrupt!))))
   (run-agent-turn! "cancel across two foreground tools"))
 
-(check-false "cancel prevents a subsequent foreground command during cleanup" second-started)
-(check-false "no command side effect after cancellation request" (file/exists? marker))
-(check "interrupt leaves no foreground process owners" (length *foreground-process-handles*) 0)
+(check-false "cancel prevents a subsequent foreground command during cleanup"
+  second-started)
+(check-false "no command side effect after cancellation request"
+  (file/exists? marker))
+(check "interrupt leaves no foreground process owners"
+  (length *foreground-process-handles*)
+  0)
 ;; Cleanup even on the intentionally failing pre-fix run.
 (set! terminate-proc! native-terminate)
 (set! register-foreground-process! native-register)
