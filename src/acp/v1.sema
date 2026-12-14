@@ -1,0 +1,64 @@
+;; ACP v1 connection methods. Session state and turns belong to the caller.
+(load "stdio.sema")
+
+(defun acp/initialize! (conn version params capabilities)
+  (let ((v (:protocolVersion params)) (caps (:clientCapabilities params)))
+    (if (and (= (type v) :int) (<= 0 v 65535))
+      (begin
+        (acp/put! conn :client (if (map? caps) caps {}))
+        {:result {:protocolVersion 1
+          :agentInfo {:name "sema-coder" :version version}
+          :agentCapabilities capabilities
+          :authMethods []}})
+      (acp/rpc-error -32602 "Invalid protocolVersion"))))
+
+(defun acp/v1-handlers (version app)
+  "Negotiate the protocol before dispatching application methods. A request
+   handler returns a reply body, a deferred job, or nil for unknown methods."
+  {:request (lambda (conn id method params)
+     (cond
+       ((= method "initialize")
+         (if (contains? (acp/state conn) :client)
+           (acp/rpc-error -32600 "Already initialized")
+           (acp/initialize! conn version params (get app :capabilities {}))))
+       ((not (contains? (acp/state conn) :client))
+         (acp/rpc-error -32600 "Initialize first"))
+       (else
+         (or (and (:request app) ((:request app) conn id method params))
+           (acp/rpc-error -32601 "Method not found")))))
+   :notification (lambda (conn method params)
+     (when (and (contains? (acp/state conn) :client) (:notification app))
+       ((:notification app) conn method params)))
+   :shutdown (:shutdown app)})
+
+(defun acp/update! (scope session-id update)
+  (when (acp/live? scope)
+    (acp/notify! (:conn scope)
+      "session/update"
+      {:sessionId session-id :update update})))
+
+(defun acp/text! (scope session-id delta)
+  (unless (= delta "")
+    (acp/update! scope
+      session-id
+      {:sessionUpdate "agent_message_chunk" :content {:type "text" :text delta}})))
+
+(defun acp/request-permission! (scope session-id tool-call timeout-ms)
+  "Only selection of the offered allow_once option permits the operation."
+  (try
+    (let* ((reply
+             (acp/call! scope
+               "session/request_permission"
+               {:sessionId session-id
+                :toolCall tool-call
+                :options (list {:optionId "yes" :kind "allow_once" :name "Allow once"}
+                  {:optionId "no" :kind "reject_once" :name "Reject once"})}
+               timeout-ms))
+           (result (:result reply))
+           (outcome (and (map? result) (:outcome result))))
+      (if (and (map? outcome)
+          (= (:outcome outcome) "selected")
+          (= (:optionId outcome) "yes"))
+        :allow
+        :deny))
+    (catch e :deny)))

@@ -1,0 +1,192 @@
+;; ACP v1 over stdio. Only the dispatcher publishes or removes sessions.
+(load "tools.sema")
+(load "../turn_runner.sema")
+
+(defun acp/provider-error (model)
+  ;; The runtime always registers Ollama, even without a configured provider.
+  (let* ((provider
+           (or (model-provider-name default-config model)
+             (cond
+               ((string/starts-with? model "claude-") "anthropic")
+               ((string/starts-with? model "gpt-") "openai")
+               (else #f))))
+         (key
+           (if provider
+             (:env-key (provider-descriptor-by-name provider))
+             (string/join (provider-env-keys) " or ")))
+         (ready
+           (try
+             (begin
+               (llm/auto-configure)
+               (when provider (llm/set-default provider))
+               (let ((current (:name (llm/current-provider))))
+                 (and current
+                   (if provider
+                     (= current (string->keyword provider))
+                     (or (not (= current :ollama))
+                       (not (= model ""))
+                       (env "OLLAMA_HOST")
+                       (= (env "SEMA_CHAT_PROVIDER") "ollama"))))))
+             (catch e #f))))
+    (unless ready
+      (acp/rpc-error -32000 f"Set ${key} before launching Sema Coder"))))
+
+(defun acp/stop-reason (prior result)
+  ;; At the turn limit the last provider response can still contain calls.
+  (let ((rounds
+          (filter
+            (lambda (m)
+              (and (= (message-role m) "assistant")
+                (not (null? (get m :tool-calls '())))))
+            (drop (length prior) (:messages result)))))
+    (if (>= (length rounds) (:max-turns default-config))
+      "max_turn_requests"
+      "end_turn")))
+
+(defun acp/prompt-job (active input model finish!)
+  (let* ((session (:session active))
+         (sid (:id session))
+         (cwd (:cwd session))
+         (prior (:messages session))
+         (capture #f)
+         (tools #f))
+    (define (run scope)
+      (acp/connect! session)
+      (set! tools (acp/turn-tools scope session (:process active)))
+      (set! capture
+        (turn/new (:sequence session)
+          input
+          prior
+          (lambda () (acp/live? scope))
+          (:event tools)
+          (lambda (delta) (acp/text! scope sid delta))))
+      (let* ((a
+               (agent
+                 {:system (build-system-prompt cwd
+                    (str (sys/os) " " (sys/arch))
+                    :editor)
+                  :model model
+                  :tools (:definitions tools)
+                  :max-turns (:max-turns default-config)}))
+             (result ((:run capture) run-turn-streaming a ""))
+             (final (last (:messages result))))
+        (when
+          (and (= ((:chars capture)) 0)
+            (= (message-role final) "assistant")
+            (null? (get final :tool-calls '())))
+          (acp/text! scope sid (:response result)))
+        result))
+    (define (finish outcome)
+      (stop-owned-process! (:process active))
+      ;; Cancellation can interrupt a reconnect before all servers are ready.
+      (when (or (not tools) ((:mcp-active? tools))) (acp/disconnect! session))
+      (let* ((result (:value outcome))
+             (history
+               (if capture
+                 (:messages
+                   ((:settle capture)
+                     {:result result :cancelled (:cancelled outcome)}))
+                 prior)))
+        (finish! (assoc session :messages history))
+        (cond
+          (result {:result {:stopReason (acp/stop-reason prior result)}})
+          ((:cancelled outcome) {:result {:stopReason "cancelled"}})
+          (else (acp/rpc-error -32603 "Agent turn failed")))))
+    (acp/defer run finish)))
+
+(defun acp/application (model auth-error)
+  (let ((sessions {}) (opening {}) (closing {}) (active #f) (seq 0))
+    (define (publish session)
+      (set! sessions (assoc sessions (:id session) session))
+      {:result {:sessionId (:id session)}})
+    (define (open-servers session)
+      (let ((sid (:id session)))
+        (set! opening (assoc opening sid session))
+        (acp/defer
+          (lambda (scope)
+            (acp/connect! session)
+            #t)
+          (lambda (outcome)
+            (set! opening (dissoc opening sid))
+            (if (:value outcome)
+              (publish session)
+              (begin
+                (acp/disconnect! session)
+                (acp/rpc-error -32603 "MCP connection failed")))))))
+    (define (new-session params)
+      (let ((spec (try (acp/session-spec params) (catch e #f))))
+        (cond
+          ((not spec)
+            (acp/rpc-error -32602 "Expected absolute cwd and stdio mcpServers"))
+          (auth-error auth-error)
+          (else (set! seq (+ seq 1))
+            (let ((session (acp/new-session f"s${seq}" spec)))
+              (if (null? (:servers spec))
+                (publish session)
+                (open-servers session)))))))
+    (define (start-prompt id session blocks)
+      (let ((input (try (acp/prompt-text (:cwd session) blocks) (catch e #f))))
+        (cond
+          (active (acp/rpc-error -33001 "A prompt is already running"))
+          ((not input)
+            (acp/rpc-error -32602 "Expected text or resource_link blocks"))
+          (else
+            (set! active
+              {:id id
+               :process (mutable-array/new 1 #f)
+               :done (channel/new 1)
+               :session (assoc session
+                 :sequence (+ (:sequence session) 1)
+                 :prompts (cons blocks (get session :prompts '())))})
+            (acp/prompt-job active
+              input
+              model
+              (lambda (updated)
+                (set! sessions (assoc sessions (:id updated) updated))
+                (channel/close (:done active))
+                (set! active #f)))))))
+    (define (running? sid) (and active (= sid (:id (:session active)))))
+    (define (close! sid)
+      (when (contains? sessions sid)
+        (acp/disconnect! (get sessions sid))
+        (set! sessions (dissoc sessions sid)))
+      (set! closing (dissoc closing sid))
+      {:result {}})
+    (define (close-session conn sid)
+      (if (running? sid)
+        (let ((done (:done active)))
+          (set! closing (assoc closing sid #t))
+          (acp/cancel! conn (:id active))
+          ;; Wait off the dispatcher so it can settle the original prompt first.
+          (acp/defer (lambda (scope) (channel/recv done))
+            (lambda (_) (close! sid))))
+        (close! sid)))
+    (define (request conn id method params)
+      (let ((sid (:sessionId params)))
+        (cond
+          ((= method "session/new") (new-session params))
+          ((not (member method '("session/close" "session/prompt"))) nil)
+          ((not (acp/nonempty? sid)) (acp/rpc-error -32602 "Expected sessionId"))
+          ((= method "session/close") (close-session conn sid))
+          ((or (contains? closing sid) (not (contains? sessions sid)))
+            (acp/rpc-error -32002 "Session not found" {:sessionId sid}))
+          (else (start-prompt id (get sessions sid) (:prompt params))))))
+    (define (notify conn method params)
+      (when (and (= method "session/cancel") (running? (:sessionId params)))
+        (acp/cancel! conn (:id active))))
+    (define (shutdown conn)
+      (when active (stop-owned-process! (:process active)))
+      (for-each
+        acp/disconnect!
+        (vals sessions))
+      (for-each
+        acp/disconnect!
+        (vals opening)))
+    {:request request
+     :notification notify
+     :shutdown shutdown
+     :capabilities {:sessionCapabilities {:close {}}}}))
+
+(defun acp/main! (version model)
+  (acp/stdio!
+    (acp/v1-handlers version (acp/application model (acp/provider-error model)))))

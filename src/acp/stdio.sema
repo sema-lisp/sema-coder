@@ -1,0 +1,101 @@
+;; ACP v1 stdio. The only stdout operation is the writer's write-line.
+(load "jsonrpc.sema")
+
+(define ACP-FRAME-LIMIT (* 8 1024 1024))
+(define ACP-READ-SIZE (* 16 1024))
+
+(defun acp/decode-frame (bytes)
+  (try
+    {:event :message :message (json/decode (bytes/->string bytes))}
+    (catch e {:event :parse-error})))
+
+(defun acp/read-frames! (input emit limit)
+  "Split before decoding UTF-8. Keep a partial frame as reversed slices to
+   avoid recopying the prefix on every read. Discard an oversize line through
+   its LF and resume at the next byte. EOF discards any unterminated frame."
+  (let read ((parts '()) (size 0))
+    (let* ((chunk (stream/read input ACP-READ-SIZE)) (n (bytes/length chunk)))
+      (unless (= n 0)
+        (let split ((start 0) (prior parts) (used size))
+          (let* ((lf (bytes/find chunk 10 start))
+                 (end (or lf n))
+                 (total (+ used (- end start)))
+                 (over? (> total limit))
+                 (slices
+                   (cond
+                     (over? '())
+                     ((= start end) prior)
+                     (else (cons (bytes/slice chunk start end) prior)))))
+            (if lf
+              (begin
+                (emit
+                  (cond
+                    (over? {:event :oversize})
+                    ((null? slices) {:event :parse-error})
+                    (else
+                      (acp/decode-frame
+                        (apply bytevector/append (reverse slices))))))
+                (split (+ lf 1) '() 0))
+              (read slices (min total (+ limit 1))))))))))
+
+(defun acp/read-loop! (conn input)
+  (let ((enqueue (lambda (event) (channel/send (:in conn) event))))
+    (try
+      (begin
+        (acp/read-frames! input enqueue ACP-FRAME-LIMIT)
+        (enqueue {:event :eof}))
+      (catch e (enqueue {:event :read-error})))))
+
+(defun acp/write-loop! (conn write-line)
+  (try
+    (let loop ()
+      (let ((msg (channel/recv (:out conn))))
+        (when msg
+          (write-line (string/append (json/encode msg) "\n"))
+          (loop))))
+    (catch e
+      ;; Wake both a dispatcher waiting for input and a producer blocked
+      ;; by the bounded output queue.
+      (acp/put! conn :write-failed #t)
+      (channel/close (:out conn))
+      (channel/close (:in conn)))))
+
+(defun acp/dispatch-loop! (conn handlers)
+  (let loop ()
+    (let ((item (channel/recv (:in conn))))
+      (cond
+        ((or (not item) (:write-failed (acp/state conn))) :write-error)
+        ((= (:event item) :eof) :eof)
+        ((= (:event item) :read-error) :read-error)
+        (else
+          (match (:event item)
+            (:message (acp/dispatch! conn handlers (:message item)))
+            (:settled (acp/settle! conn (:id item) (:outcome item)))
+            (:parse-error
+              (acp/respond! conn nil (acp/rpc-error -32700 "Parse error")))
+            (:oversize
+              (acp/respond! conn nil (acp/rpc-error -32600 "Frame too large"))))
+          (loop))))))
+
+(defun acp/serve! (handlers input write-line)
+  "Run one connection. A handler must defer work that needs the dispatcher.
+   Close producers before draining queued output on clean EOF."
+  (let* ((conn (acp/connection))
+         (reader (async (acp/read-loop! conn input)))
+         (writer (async (acp/write-loop! conn write-line)))
+         (status (try (acp/dispatch-loop! conn handlers) (catch e :failed))))
+    (async/cancel reader)
+    (channel/close (:in conn))
+    (acp/stop-jobs! conn)
+    (channel/close (:out conn))
+    (try (await reader) (catch e nil))
+    (await writer)
+    (when (:shutdown handlers) ((:shutdown handlers) conn))
+    (if (:write-failed (acp/state conn)) :write-error status)))
+
+(defun acp/stdio! (handlers)
+  (acp/serve! handlers
+    *stdin*
+    (lambda (line)
+      (stream/write-string *stdout* line)
+      (stream/flush *stdout*))))

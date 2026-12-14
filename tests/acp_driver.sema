@@ -1,0 +1,76 @@
+;; A scripted session over the production transport. Only a counted test
+;; handler executes. Never pass client input to a command or a real provider.
+(load "../src/agent.sema")
+(load "../src/acp/v1.sema")
+
+(define calls 0)
+(define active #f)
+(define sequence 0)
+(deftool counted
+  "Count approved calls."
+  {}
+  (lambda ()
+    (set! calls (+ calls 1))
+    "done"))
+
+(defun prompt-job (id params)
+  (set! active {:id id :session (:sessionId params)})
+  (set! sequence (+ sequence 1))
+  (let* ((session (:sessionId params))
+         (tool-id f"t${sequence}")
+         (tool
+           {:toolCallId tool-id :title "Count" :kind "other" :status "pending"}))
+    (acp/defer
+      (lambda (scope)
+        (acp/text! scope session "")
+        (acp/text! scope session "Before the tool\n")
+        (let* ((policy
+                 (lambda (request)
+                   (acp/update! scope
+                     session
+                     (assoc tool :sessionUpdate "tool_call"))
+                   (acp/request-permission! scope session tool 5000)))
+               (tools
+                 (approval/external-tools workspace-root
+                   policy
+                   (list {:source :custom :definition counted :server nil})))
+               (ok
+                 (try
+                   (begin
+                     (tool/invoke (nth tools 1) {:name "counted" :arguments {}})
+                     #t)
+                   (catch e #f))))
+          (acp/update! scope
+            session
+            {:sessionUpdate "tool_call_update"
+             :toolCallId tool-id
+             :status (if ok "completed" "failed")})))
+      (lambda (outcome)
+        (set! active #f)
+        (cond
+          ((:failed outcome) (acp/rpc-error -32603 "Internal error"))
+          ((:cancelled outcome) {:result {:stopReason "cancelled"}})
+          (else {:result {:stopReason "end_turn"}}))))))
+
+(defun scripted-request (conn id method params)
+  (match method
+    ("session/new" {:result {:sessionId "s1"}})
+    ("session/prompt"
+      (if active (acp/rpc-error -33001 "Busy") (prompt-job id params)))
+    ("_echo" {:result params})
+    ("_state"
+      {:result {:calls calls :pending (count (:pending (acp/state conn)))}})
+    (_ nil)))
+
+(defun scripted-notification (conn method params)
+  (when
+    (and active
+      (= method "session/cancel")
+      (= (:sessionId params) (:session active)))
+    (acp/cancel! conn (:id active))))
+
+(define status
+  (acp/stdio!
+    (acp/v1-handlers "test"
+      {:request scripted-request :notification scripted-notification})))
+(unless (= status :eof) (exit 1))

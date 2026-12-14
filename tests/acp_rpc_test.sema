@@ -1,0 +1,202 @@
+(load "harness.sema")
+(load "../src/acp/v1.sema")
+
+(defun frames (raw limit)
+  (let ((out '()))
+    (acp/read-frames! (stream/from-bytes raw)
+      (lambda (event) (set! out (cons event out)))
+      limit)
+    (reverse out)))
+
+;; Put the first byte of a four-byte codepoint at the end of the first read.
+(let* ((prefix (string/repeat "a" (- ACP-READ-SIZE 2)))
+       (input (str "\"" prefix "🌿\\nend\"\r\n{}\n{\"partial\":true}"))
+       (events (frames (string->utf8 input) ACP-FRAME-LIMIT)))
+  (check "only LF-terminated frames dispatch"
+    (map :event events)
+    '(:message :message))
+  (check-true "UTF-8 and escaped newline cross reads intact"
+    (= (:message (car events)) (str prefix "🌿\nend")))
+  (check "frame after split text" (:message (nth events 1)) {}))
+
+(check "bad UTF-8, empty line and invalid JSON recover independently"
+  (map :event
+    (frames (bytevector/append #u8(255 10 10) (string->utf8 "?\n{}\n")) 32))
+  '(:parse-error :parse-error :parse-error :message))
+(check "limit counts bytes before LF"
+  (map :event (frames (string->utf8 "\"🌿\"\n\"🌿a\"\n{}\n") 6))
+  '(:message :oversize :message))
+(let ((events
+        (frames
+          (string->utf8 (str (string/repeat "x" (+ ACP-READ-SIZE 4)) "{}\n{}\n"))
+          32)))
+  (check "discard whole oversize frame including apparent object at end"
+    events
+    '({:event :oversize} {:event :message :message {}})))
+
+(define request {:jsonrpc "2.0" :method "demo"})
+(check "absent ID" (acp/classify request) :notification)
+(for-each
+  (lambda (id)
+    (check f"valid ID ${id}" (acp/classify (assoc request :id id)) :request))
+  (list 0 "0" nil "" -9223372036854775808 9223372036854775807))
+(for-each
+  (lambda (v) (check "invalid envelope" (acp/classify v) :invalid))
+  (list nil
+    '()
+    (list request)
+    #f
+    "text"
+    {}
+    {:method "missing version"}
+    (assoc request :jsonrpc "1.0")
+    (assoc request :method 12)
+    (assoc request :id #f)
+    (assoc request :id '())
+    (assoc request :id {})
+    (assoc request :id 1.5)
+    (assoc request :id 9223372036854775808)
+    (assoc request :id -9223372036854775809)))
+(check-true "null result" (acp/reply? {:result nil}))
+(check-true "false result" (acp/reply? {:result #f}))
+(check-false "result and error conflict"
+  (acp/reply? {:result nil :error {:code 2 :message "bad"}}))
+(check-false "non-integer code"
+  (acp/reply? {:error {:code 0.1 :message "bad"}}))
+
+(define conn (acp/connection))
+(define events '())
+(define handlers
+  (acp/v1-handlers "test"
+    {:request (lambda (c id method params)
+       (match method
+         ("fail" (error "private details"))
+         ("missing" (acp/rpc-error -32002 "Resource not found" {:sessionId "s"}))
+         (_ nil)))
+     :notification (lambda (c method params) (set! events (cons method events)))}))
+
+(defun dispatch (m)
+  (acp/dispatch! conn handlers m)
+  (channel/try-recv (:out conn)))
+
+(check "before initialize, notifications have no reply" (dispatch request) nil)
+(check "notifications also have no effect before initialize" events '())
+(check "before initialize"
+  (:code (:error (dispatch (assoc request :id 2))))
+  -32600)
+(check "initialize requires version"
+  (:code (:error (dispatch (assoc request :method "initialize" :id 1))))
+  -32602)
+(check "unknown capabilities do not change the agent's claims"
+  (:agentCapabilities
+    (:result
+      (dispatch
+        (assoc request
+          :id 4
+          :method "initialize"
+          :params
+            {:protocolVersion 1 :clientCapabilities {:terminal #t :future {}}}))))
+  {})
+(check "client capabilities retained"
+  (:client (acp/state conn))
+  {:terminal #t :future {}})
+(check "notification" (dispatch request) nil)
+(check "notification delivered" events '("demo"))
+(check "malformed notification silent" (dispatch (assoc request :params 1)) nil)
+(check "bad params skipped" events '("demo"))
+(check "response without pending request is ignored"
+  (dispatch {:jsonrpc "2.0" :id 0 :result nil})
+  nil)
+(check "invalid request with unknown ID"
+  (dispatch {})
+  {:id nil :jsonrpc "2.0" :error {:code -32600 :message "Invalid request"}})
+(check "bad request params retain ID"
+  (dispatch (assoc request :params "invalid" :id "a"))
+  {:id "a" :jsonrpc "2.0" :error {:code -32602 :message "Invalid params"}})
+(check "internal errors do not expose details"
+  (dispatch (assoc request :method "fail" :id "b"))
+  {:id "b" :jsonrpc "2.0" :error {:code -32603 :message "Internal error"}})
+(check "error data preserved"
+  (:data (:error (dispatch (assoc request :method "missing" :id 7))))
+  {:sessionId "s"})
+
+;; Two callers can wait independently even with numerically similar IDs.
+(define saved-scope #f)
+(defun reverse-call (method)
+  (acp/defer
+    (lambda (scope)
+      (set! saved-scope scope)
+      (:result (acp/call! scope method {} 2000)))
+    (lambda (outcome) {:result (:value outcome)})))
+
+(defun settle-next! ()
+  (let ((msg (channel/recv (:in conn))))
+    (acp/settle! conn (:id msg) (:outcome msg))
+    (channel/recv (:out conn))))
+
+(acp/start! conn 0 (reverse-call "first"))
+(define first-id (:id (channel/recv (:out conn))))
+(acp/start! conn "0" (reverse-call "second"))
+(define second-id (:id (channel/recv (:out conn))))
+(check "duplicate active ID rejected"
+  (:code (:error (dispatch (assoc request :id 0))))
+  -32600)
+(check "replies never generate replies"
+  (dispatch {:jsonrpc "2.0" :id second-id :result #f})
+  nil)
+(check "reverse completion, string owner"
+  (settle-next!)
+  {:jsonrpc "2.0" :id "0" :result #f})
+(check-false "old scope retired" (acp/live? saved-scope))
+(acp/update! saved-scope "s" {})
+(check "retired updates dropped" (channel/try-recv (:out conn)) nil)
+(dispatch {:jsonrpc "2.0" :id first-id :result nil})
+(check "reverse completion, integer owner"
+  (settle-next!)
+  {:jsonrpc "2.0" :id 0 :result nil})
+
+(acp/start! conn
+  "timeout"
+  (acp/defer
+    (lambda (scope) (acp/request-permission! scope "s" {:toolCallId "t"} 15))
+    (lambda (outcome) {:result (:value outcome)})))
+(define expired (:id (channel/recv (:out conn))))
+(check "permission timeout denies" (:result (settle-next!)) :deny)
+(check "timeout releases pending request" (:pending (acp/state conn)) {})
+(check "late approval after timeout ignored"
+  (dispatch
+    {:jsonrpc "2.0"
+     :id expired
+     :result {:outcome {:outcome "selected" :optionId "yes"}}})
+  nil)
+
+(acp/start! conn 4 (reverse-call "waiting"))
+(channel/recv (:out conn))
+(acp/stop-jobs! conn)
+(check "disconnect cancels workers" (:jobs (acp/state conn)) {})
+(check "disconnect releases pending replies" (:pending (acp/state conn)) {})
+(check-false "connection lifetime ends" (acp/live? saved-scope))
+
+(define stopped 0)
+(define shutdown-handler
+  {:shutdown (lambda (conn) (set! stopped (+ stopped 1)))})
+(check "output failure unblocks full queues"
+  (acp/serve! shutdown-handler
+    (stream/from-string (string/repeat "{}\n" 200))
+    (lambda (s) (error "writer failed")))
+  :write-error)
+(check "bad stream stops reader"
+  (acp/serve! shutdown-handler *stdout* (lambda (s) nil))
+  :read-error)
+(check "shutdown once per connection" stopped 2)
+
+(define sent '())
+(check "clean EOF drains writer"
+  (acp/serve! shutdown-handler
+    (stream/from-string (str (string/repeat "!\n" 40) "{}\n"))
+    (lambda (line) (set! sent (cons line sent))))
+  :eof)
+(check "all frames delivered" (length sent) 41)
+(check "ordered output" (:code (:error (json/decode (car sent)))) -32600)
+(check "first parse failure" (:code (:error (json/decode (last sent)))) -32700)
+(done)

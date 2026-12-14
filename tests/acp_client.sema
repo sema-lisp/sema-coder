@@ -1,0 +1,53 @@
+(load "harness.sema")
+
+(defun test-script (file)
+  (let loop ((args (sys/args)))
+    (cond
+      ((null? args) (path/join "tests" file))
+      ((string/ends-with? (car args) ".sema")
+        (path/join (path/dir (car args)) file))
+      (else (loop (cdr args))))))
+
+(define child #f)
+(define buffer "")
+(define frame-timeout-ms 5000)
+
+(defun start-driver! (name)
+  (set! child
+    (proc/spawn
+      (list "env"
+        "-i"
+        (str "PATH=" (env "PATH"))
+        (str "HOME=" (env "HOME"))
+        "sema"
+        (test-script name)))))
+
+(defun send! (body)
+  (proc/write-stdin child (str (json/encode (assoc body :jsonrpc "2.0")) "\n")))
+
+(defun receive! ()
+  ;; Read before closing stdin. A buffered writer or a blocked dispatcher
+  ;; fails this deadline instead of hanging the suite.
+  (let loop ((until (+ (time-ms) frame-timeout-ms)))
+    (let ((lf (string/index-of buffer "\n")))
+      (cond
+        (lf
+          (let ((line (string/slice buffer 0 lf)))
+            (set! buffer (string/slice buffer (+ lf 1) (string/length buffer)))
+            (let ((msg (json/decode line)))
+              (check "only RPC frames on stdout" (:jsonrpc msg) "2.0")
+              msg)))
+        ((>= (time-ms) until)
+          (error (str "no frame, stderr: " (proc/read-stderr child))))
+        (else (set! buffer (str buffer (proc/read-stdout child)))
+          (async/sleep 2)
+          (loop until))))))
+
+(defun query (id method params)
+  (send! {:id id :method method :params params})
+  (let ((msg (receive!)))
+    (check "request ID and type preserved" (:id msg) id)
+    msg))
+
+(defun answer (id option)
+  (send! {:id id :result {:outcome {:outcome "selected" :optionId option}}}))

@@ -1,0 +1,34 @@
+;; Run the complete server and agent loop with a deterministic local model.
+(load "../src/acp/server.sema")
+
+(defun fixture-call (name args)
+  {:content ""
+   :tool-calls (list {:id "provider-call" :name name :arguments args})})
+
+(defun fixture-complete (req)
+  (let* ((messages (:messages req)) (m (last messages)) (input (:content m)))
+    (cond
+      ((= (:role m) "tool") {:content (str "Tool returned " input)})
+      ((= input "history") {:content (json/encode messages)})
+      ((= input "system") {:content (:system req)})
+      ((= input "outside") (fixture-call "read-file" {:path "../outside.txt"}))
+      ((= input "read") (fixture-call "read-file" {:path "sample.txt"}))
+      ((= input "edit")
+        (fixture-call "edit-file"
+          {:path "sample.txt" :old_string "before" :new_string "after"}))
+      ((= input "write")
+        (fixture-call "write-file" {:path "new.txt" :content "created"}))
+      ((= input "command")
+        (fixture-call "bash" {:command "cat sample.txt; exit 3"}))
+      ((= input "sleep")
+        (fixture-call "bash" {:command "touch started; sleep 1; touch leaked"}))
+      ((= input "external")
+        (fixture-call "call-external-tool"
+          {:name "docs" :arguments {:symbol "string/split"}}))
+      ((= input "fail") (error "private provider detail"))
+      (else {:content (str "Received " input)}))))
+
+(llm/define-provider :fixture
+  {:default-model "fixture" :complete fixture-complete})
+(llm/set-default "fixture")
+(acp/stdio! (acp/v1-handlers "test" (acp/application "fixture" #f)))

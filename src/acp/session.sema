@@ -1,0 +1,165 @@
+;; Sessions retain conversation state and own all client-supplied MCP servers.
+(load "../agent.sema")
+
+(defun acp/nonempty? (s)
+  (and (string? s) (not (= (string/trim s) "")) (not (string/contains? s "\0"))))
+
+(defun acp/valid-args? (args)
+  (and (list? args)
+    (every? (lambda (v) (and (string? v) (not (string/contains? v "\0")))) args)))
+
+(defun acp/env-map (pairs)
+  (unless (list? pairs) (error "Expected env array"))
+  (foldl
+    (lambda (vars entry)
+      (unless
+        (and (map? entry)
+          (acp/nonempty? (:name entry))
+          (not (string/contains? (:name entry) "="))
+          (not (contains? vars (:name entry)))
+          (string? (:value entry))
+          (not (string/contains? (:value entry) "\0")))
+        (error "Invalid env entry"))
+      (assoc vars (:name entry) (:value entry)))
+    {}
+    pairs))
+
+(defun acp/session-spec (params)
+  ;; Validate the entire array before launching even the first child.
+  (let ((path (:cwd params)) (servers (:mcpServers params)))
+    (unless
+      (and (acp/nonempty? path)
+        (path/absolute? path)
+        (:is-dir (file/info path))
+        (list? servers))
+      (error "Invalid session parameters"))
+    (let* ((cwd (path/canonicalize path))
+           (names '())
+           (decls
+             (map
+               (lambda (srv)
+                 (unless
+                   (and (map? srv)
+                     (acp/nonempty? (:name srv))
+                     (not (member (:name srv) names))
+                     (= (get srv :type "stdio") "stdio")
+                     (not (contains? srv :url))
+                     (acp/nonempty? (:command srv))
+                     (acp/valid-args? (:args srv)))
+                   (error "Expected unique stdio servers"))
+                 (set! names (cons (:name srv) names))
+                 {:name (:name srv)
+                  :opts {:command (:command srv)
+                   :args (:args srv)
+                   :env (acp/env-map (:env srv))
+                   :cwd cwd}})
+               servers)))
+      {:cwd cwd :servers decls})))
+
+(defun acp/new-session (id spec)
+  (assoc spec
+    :id id
+    :handles (mutable-array/new 1 '())
+    :connecting (mutable-array/new 1 #f)
+    :messages '()
+    :sequence 0))
+
+(defun acp/servers (session) (mutable-array/get (:handles session) 0))
+
+(defun acp/disconnect! (session)
+  (let ((servers (acp/servers session))
+        (task (mutable-array/get (:connecting session) 0)))
+    (when task
+      (mutable-array/set! (:connecting session) 0 #f)
+      (await (mcp-cancel-connect! task)))
+    (mutable-array/set! (:handles session) 0 '())
+    (for-each
+      mcp-close-record!
+      servers)))
+
+(defun acp/connect! (session)
+  ;; Register opened handles immediately so disconnect can clean up a
+  ;; partially connected session. A cancelled MCP call can drop its handle.
+  (when (null? (acp/servers session))
+    (try
+      (for-each
+        (lambda (server)
+          (let* ((h (mcp-connect-timed (:opts server) (:connecting session)))
+                 (rec {:name (:name server) :handle h}))
+            (mutable-array/set! (:handles session)
+              0
+              (append (acp/servers session) (list rec)))
+            (mcp/tools->sema h)))
+        (:servers session))
+      (catch e (acp/disconnect! session) (error "MCP connection failed")))))
+
+(defun acp/mcp-records (session)
+  (let ((seen (tool-names)))
+    (filter
+      (lambda (r)
+        (let ((name (tool/name (:definition r))))
+          (if (member name seen)
+            #f
+            (begin
+              (set! seen (cons name seen))
+              #t))))
+      (flat-map
+        (lambda (r)
+          (mcp-tool-records
+            (assoc r :status :connected :tools (mcp/tools->sema (:handle r)))))
+        (acp/servers session)))))
+
+(defun acp/decode-path (path)
+  ;; URI escapes encode UTF-8 bytes. A literal plus in a path stays a plus.
+  (let ((bytes (string->utf8 path)))
+    (let loop ((i 0) (parts '()))
+      (let ((at (bytes/find bytes 37 i)))
+        (if at
+          (let ((hex (bytes/->string bytes (+ at 1) (+ at 3))))
+            (unless (regex/match #"^[0-9a-fA-F]{2}$" hex)
+              (error "Invalid URI escape"))
+            (loop (+ at 3)
+              (cons (bytevector (string->number hex 16))
+                (cons (bytes/slice bytes i at) parts))))
+          (bytes/->string
+            (apply bytevector/append
+              (reverse (cons (bytes/slice bytes i (bytes/length bytes)) parts)))))))))
+
+(defun acp/reference (cwd block)
+  (let ((uri (:uri block)) (name (:name block)))
+    (unless
+      (and (acp/nonempty? name)
+        (acp/nonempty? uri)
+        (regex/match #"^[a-zA-Z][a-zA-Z0-9+.-]*:[^\s]+$" uri))
+      (error "Invalid resource link"))
+    (let* ((local? (string/starts-with? (string/lower uri) "file:"))
+           (file
+             (and local?
+               (regex/match #"(?i)^file://(?:localhost)?(/[^?#]*)(?:[?#].*)?$"
+                 uri)))
+           (ref {:name name :uri uri}))
+      (when (and local? (not file)) (error "Unsupported file URI"))
+      (str "[Resource link] "
+        (json/encode
+          (if file
+            (let ((path (acp/decode-path (car (:groups file)))))
+              (unless (acp/nonempty? path) (error "Invalid file path"))
+              ;; A valid link need not refer to an accessible file.
+              (if (path/within? cwd path)
+                (assoc ref :path path)
+                (assoc ref :access "outside workspace")))
+            ref))))))
+
+(defun acp/prompt-text (cwd blocks)
+  (unless (and (list? blocks) (not (null? blocks)))
+    (error "Expected content blocks"))
+  (string/join
+    (map
+      (lambda (block)
+        (unless (map? block) (error "Invalid prompt block"))
+        (cond
+          ((and (= (:type block) "text") (string? (:text block))) (:text block))
+          ((= (:type block) "resource_link") (acp/reference cwd block))
+          (else (error "Unsupported prompt content"))))
+      blocks)
+    "\n"))

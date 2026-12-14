@@ -1,0 +1,124 @@
+(load "acp_client.sema")
+(start-driver! "acp_driver.sema")
+
+(defun begin-prompt (id)
+  (send!
+    {:id id
+     :method "session/prompt"
+     :params {:sessionId "s1" :prompt (list {:type "text" :text "count"})}})
+  (let* ((chunk (receive!))
+         (event (receive!))
+         (update (:update (:params event)))
+         (request (receive!)))
+    (check "first chunk arrives while the prompt is open"
+      (:params chunk)
+      {:sessionId "s1"
+       :update {:sessionUpdate "agent_message_chunk"
+        :content {:type "text" :text "Before the tool\n"}}})
+    (check "pending update before permission" (:method event) "session/update")
+    (check "tool pending" (:status update) "pending")
+    (check "reverse request arrives with stdin open"
+      (:method request)
+      "session/request_permission")
+    (check "permission matches pending tool"
+      (:toolCallId (:toolCall (:params request)))
+      (:toolCallId update))
+    (check "only once options offered"
+      (map :kind (:options (:params request)))
+      '("allow_once" "reject_once"))
+    (:id request)))
+
+(defun finish-prompt (id expected)
+  (let* ((event (receive!)) (reply (receive!)))
+    (check "terminal tool update" (:status (:update (:params event))) expected)
+    (check "original prompt settled" (:id reply) id)
+    (check "turn ended" (:stopReason (:result reply)) "end_turn")))
+
+(defun inspect (expected pending)
+  (check "counted calls and pending requests"
+    (:result (query "state" "_state" {}))
+    {:calls expected :pending pending}))
+
+(defun exercise! ()
+  (proc/write-stdin child "{bad json}\r\n")
+  (check "bad input does not close the connection"
+    (:code (:error (receive!)))
+    -32700)
+  (check "initialize required"
+    (:code (:error (query 0 "session/new" {})))
+    -32600)
+  (check "bad version rejected"
+    (:code (:error (query "0" "initialize" {:protocolVersion -1})))
+    -32602)
+  (let ((init (:result (query nil "initialize" {:protocolVersion 2}))))
+    (check "negotiated version" (:protocolVersion init) 1)
+    (check "no optional capabilities" (:agentCapabilities init) {})
+    (check "no authentication methods" (:authMethods init) '()))
+  (check "duplicate initialization"
+    (:code (:error (query 3 "initialize" {:protocolVersion 1})))
+    -32600)
+  (send! {:method "unknown-notification"})
+  (send! {:method "session/cancel" :params {:sessionId "s1"}})
+  (check "unknown request" (:code (:error (query 4 "unknown" {}))) -32601)
+  (check "new session"
+    (:sessionId
+      (:result (query 5 "session/new" {:cwd (sys/cwd) :mcpServers []})))
+    "s1")
+  (let ((text (str (string/repeat "x" 300000) " a\nb\r\n")))
+    (check-true "larger than the runtime line reader"
+      (= (:text (:result (query "echo" "_echo" {:text text}))) text)))
+
+  ;; The first request uses the same ID in both directions. No reply or
+  ;; request can settle a job in the other direction.
+  (let ((peer-id (begin-prompt "p1")))
+    (check "intentional ID overlap" peer-id "p1")
+    (answer 1 "yes")
+    (send! {:method "session/cancel" :params {:sessionId "other"}})
+    (inspect 0 1)
+    (check "dispatcher still accepts calls"
+      (:code (:error (query 7 "session/prompt" {:sessionId "s1"})))
+      -33001)
+    (answer peer-id "yes")
+    (finish-prompt "p1" "completed")
+    (answer peer-id "yes")
+    (inspect 1 0))
+
+  (for-each
+    (lambda (reply)
+      (let ((id (begin-prompt 0)))
+        (send! (assoc reply :id id))
+        (finish-prompt 0 "failed")
+        (inspect 1 0)))
+    (list {:result {:outcome {:outcome "selected" :optionId "no"}}}
+      {:result {:outcome {:outcome "selected" :optionId "unoffered"}}}
+      {:result {:outcome {:outcome "cancelled"}}}
+      {:error {:code -32603 :message "Client failed"}}
+      {:result {:outcome {:outcome "selected" :optionId "yes"}}
+       :error {:code -32603 :message "Invalid dual response"}}))
+
+  (let ((peer-id (begin-prompt 8)))
+    (send! {:method "session/cancel" :params {:sessionId "s1"}})
+    (send! {:method "session/cancel" :params {:sessionId "s1"}})
+    (answer peer-id "yes")
+    (let ((reply (receive!)))
+      (check "cancel settles original prompt" (:id reply) 8)
+      (check "cancelled stop reason" (:stopReason (:result reply)) "cancelled"))
+    (inspect 1 0)
+    ;; Reuse the client ID. The late response is for the retired operation.
+    (let ((next (begin-prompt 8)))
+      (answer peer-id "yes")
+      (inspect 1 1)
+      (answer next "yes")
+      (finish-prompt 8 "completed")
+      (inspect 2 0)))
+  (begin-prompt 9)
+  (proc/close-stdin child)
+  (check "EOF during permission wait"
+    (async/with-timeout 2000 (lambda () (proc/wait child)))
+    0)
+  (check "nothing after EOF" (str buffer (proc/read-stdout child)) "")
+  (check "driver has no diagnostics" (proc/read-stderr child) ""))
+
+(try (exercise!) (catch e (fail! "driver" (str e))))
+(proc/close child)
+(done)

@@ -1,0 +1,186 @@
+;; Adapt Sema's serial tool events to ACP. Each call gets a fresh ID
+;; independent of the provider IDs retained in message history.
+(load "v1.sema")
+(load "session.sema")
+
+(define ACP-PERMISSION-MS 120000)
+(define ACP-DIFF-BYTES 2000000)
+
+(defun acp/file-proposal (request before)
+  (let* ((args (:args request))
+         (edit? (= (:tool request) "edit-file"))
+         (existing? (:info before))
+         (old (if (:bytes before) (bytes/->string (:bytes before)) nil)))
+    (when (and edit? (nil? old))
+      (error "Cannot prepare edit. File missing or too large."))
+    (let* ((edit
+             (and edit?
+               (apply-edit old
+                 (:old_string args)
+                 (:new_string args)
+                 (:replace_all args))))
+           (new (if edit? (:text edit) (:content args))))
+      (when (and edit (:error edit)) (error (:error edit)))
+      {:oldText old
+       :edit edit
+       :diff (and (or (not existing?) (:bytes before))
+         (<=
+           (+ (if old (string/byte-length old) 0)
+             (string/byte-length new))
+           ACP-DIFF-BYTES)
+         {:type "diff" :path (:target before) :oldText old :newText new})})))
+
+(defun acp/tool-description (id request)
+  (let* ((name (:tool request))
+         (args (:args request))
+         (kind
+           (cond
+             ((= (:source request) :mcp) "other")
+             ((member name '("edit-file" "write-file")) "edit")
+             ((member name '("read-file" "list-dir")) "read")
+             ((member name '("grep" "find-files")) "search")
+             ((= name "bash") "execute")
+             (else "other")))
+         (path
+           (cond
+             ((= kind "edit") (:target request))
+             ((member kind '("read" "search"))
+               (resolve-dir (:cwd request) (:path args)))
+             (else #f)))
+         (title
+           (cond
+             ((= (:source request) :mcp) (str (:server request) " / " name))
+             ((= kind "execute") (str "Run " (:command args)))
+             (path (str name " " (:path args)))
+             (else name)))
+         (raw
+           (if (:server request)
+             {:server (:server request) :tool name :arguments args}
+             (assoc args :cwd (:cwd request))))
+         (call {:toolCallId id :title title :kind kind :rawInput raw})
+         (located
+           (if path
+             (assoc call
+               :locations
+                 (list
+                   (if (and (= name "read-file")
+                       (integer? (:offset args))
+                       (> (:offset args) 0))
+                     {:path path :line (:offset args)}
+                     {:path path})))
+             call))
+         (diff (and (:proposal request) (:diff (:proposal request)))))
+    (if diff (assoc located :content (list diff)) located)))
+
+(defun acp/shell-tool (ctx policy)
+  (agent-local-tool bash
+    "Run a foreground shell command in the session directory. Default timeout is 120 seconds."
+    (dissoc (tool/parameters bash) :background)
+    (lambda (command timeout)
+      (approval/require! policy
+        {:source :builtin
+         :tool "bash"
+         :cwd (:cwd ctx)
+         :args {:command command :timeout timeout}}
+        ctx)
+      (tool-finish ctx (run-foreground-command ctx command timeout)))))
+
+(defun acp/turn-tools (scope session process)
+  (let ((sid (:id session))
+        (cwd (:cwd session))
+        (seq 0)
+        (id #f)
+        (started #f)
+        (pending #f)
+        (diff #f)
+        (result #f)
+        (process-result #f)
+        (mcp-active #f))
+    (define (update status fields)
+      (acp/update! scope
+        sid
+        (assoc fields
+          :sessionUpdate "tool_call_update"
+          :toolCallId id
+          :status status)))
+    (define (start call status)
+      (set! started #t)
+      (set! diff (:content call))
+      (acp/update! scope
+        sid
+        (assoc call :sessionUpdate "tool_call" :status status)))
+    (define (authorize request)
+      (let ((call (acp/tool-description id request)))
+        (if (approval/read-only? request)
+          (begin
+            (start call "in_progress")
+            :allow)
+          (begin
+            (set! pending #t)
+            (start call "pending")
+            (acp/request-permission! scope
+              sid
+              (assoc call :status "pending")
+              ACP-PERMISSION-MS)))))
+    (define (approved! request)
+      (when pending (update "in_progress" {}))
+      (set! mcp-active (= (:source request) :mcp)))
+    (define (event! event)
+      (cond
+        ((= (:event event) "start") (set! seq (+ seq 1))
+          (set! id f"${sid}-${(:sequence session)}-${seq}")
+          (set! started #f)
+          (set! pending #f)
+          (set! result #f)
+          (set! process-result #f)
+          ;; The catalog is pure. Every other handler reports the actual
+          ;; operation from the policy after resolving arguments and origin.
+          (when (= (:tool event) "list-external-tools")
+            (start {:toolCallId id :title "List MCP tools" :kind "other"}
+              "in_progress")))
+        ((= (:event event) "end") (set! mcp-active #f)
+          (unless started
+            (start {:toolCallId id :title (:tool event) :kind "other"}
+              "pending"))
+          (let* ((failed
+                   (or (:error event)
+                     (and process-result
+                       (or (:timed-out process-result)
+                         (not (= (:exit-code process-result) 0))))))
+                 (value (or result (get event :result "")))
+                 (text (if (string? value) value (str value))))
+            ;; A content update replaces the existing diff in the editor.
+            (update (if failed "failed" "completed")
+              (if (and diff (not failed))
+                {:rawOutput value}
+                {:rawOutput (or process-result value)
+                 :content (list
+                   {:type "content"
+                    :content {:type "text" :text text}})})))
+          (set! id #f))))
+    (let* ((ctx
+             {:cwd cwd
+              :live? (lambda () (acp/live? scope))
+              :process process
+              :prepare acp/file-proposal
+              :approved! approved!
+              :result! (lambda (v) (set! result v))
+              :process-result! (lambda (v) (set! process-result v))})
+           (builtins
+             (filter
+               (lambda (t)
+                 (member (tool/name t)
+                   '("read-file" "write-file"
+                     "edit-file"
+                     "grep"
+                     "find-files"
+                     "list-dir")))
+               *builtin-tools*))
+           (records
+             (append
+               (map (lambda (t) {:definition t :source :builtin}) builtins)
+               (acp/mcp-records session))))
+      {:definitions (cons (acp/shell-tool ctx authorize)
+         (approval/tools cwd authorize records ctx))
+       :event event!
+       :mcp-active? (lambda () mcp-active)})))

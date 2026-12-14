@@ -1,0 +1,35 @@
+;; The first call waits for disconnect. Subsequent connections answer.
+;; Count invocations on disk so the test also catches automatic retries.
+(define calls (env "ACP_FIXTURE_COUNTER"))
+(unless calls (error "Missing fixture counter"))
+(define fresh (not (file/exists? calls)))
+
+(defun respond (m)
+  (match (:method m)
+    ("initialize"
+      {:protocolVersion (:protocolVersion (:params m))
+       :capabilities {:tools {}}
+       :serverInfo {:name "local" :version "1"}})
+    ("tools/list"
+      {:tools (list
+         {:name "docs"
+          :description "Test"
+          :inputSchema {:type "object"
+           :properties {:symbol {:type "string"}}}})})
+    ("tools/call"
+      (file/write calls
+        (str (if (file/exists? calls) (file/read calls) "") "x"))
+      (when fresh (async/sleep 3000))
+      {:content (list {:type "text" :text (if fresh "original" "reconnected")})})
+    (_ {})))
+
+(let loop ()
+  (let ((line (io/read-line)))
+    (when line
+      (let ((m (json/decode line)))
+        (when (contains? m :id)
+          (stream/write-string *stdout*
+            (str (json/encode {:jsonrpc "2.0" :id (:id m) :result (respond m)})
+              "\n"))
+          (stream/flush *stdout*)))
+      (loop))))
